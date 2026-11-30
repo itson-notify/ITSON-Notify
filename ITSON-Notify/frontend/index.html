@@ -1,14 +1,43 @@
 <!doctype html>
 <html lang="es">
-  <head>
-    <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
-    <meta name="theme-color" content="#2563EB" />
-    <meta name="description" content="ITSON Notify te avisa de calificaciones, tareas nuevas de iVirtual y trámites." />
-    <title>ITSON Notify</title>
-  </head>
-  <body>
-    <div id="root"></div>
-    <script type="module" src="/src/main.tsx"></script>
-  </body>
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="theme-color" content="#2563EB">
+  <meta name="description" content="ITSON Notify reúne tus tareas de Google Classroom y tus calificaciones de iVirtual y te avisa cuando hay algo nuevo.">
+  <title>ITSON Notify · Avisos de tareas y calificaciones</title>
+  <!-- Página pública estática: sin React, sin scripts y sin recursos externos.
+       La app vive en /app (app.html). -->
+  <link rel="stylesheet" href="/legal.css">
+</head>
+<body>
+  <a class="skip" href="#contenido">Saltar al contenido</a>
+  <header>
+    <a class="brand" href="/" aria-current="page">ITSON Notify</a>
+    <nav aria-label="Páginas públicas">
+      <ul>
+        <li><a href="/privacidad">Privacidad</a></li>
+        <li><a href="/terminos">Términos</a></li>
+      </ul>
+    </nav>
+  </header>
+
+  <main id="contenido">
+    <h1>ITSON Notify</h1>
+    <p>ITSON Notify es una app web para estudiantes del ITSON.</p>
+    <p>Reúne en un solo lugar tus cursos y tareas de Google Classroom y tus calificaciones de iVirtual y del portal del ITSON.</p>
+    <p>Te avisa cuando cambia una calificación, en la app y por correo o notificación del navegador.</p>
+    <p><a class="button" href="/app">Entrar a la app</a></p>
+
+    <h2>Tus datos</h2>
+    <p>Solo leemos tu información de Google Classroom: no la modificamos, no la vendemos ni la
+      usamos para publicidad. Lee el <a href="/privacidad">aviso de privacidad</a> y los
+      <a href="/terminos">términos de uso</a>.</p>
+  </main>
+
+  <footer>
+    <p>ITSON Notify es un proyecto escolar. No está afiliado ni respaldado por el ITSON ni por
+      Google. · <a href="/privacidad">Privacidad</a> · <a href="/terminos">Términos</a></p>
+  </footer>
+</body>
 </html>
