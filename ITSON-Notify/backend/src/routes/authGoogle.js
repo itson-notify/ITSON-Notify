@@ -227,15 +227,21 @@ function authGoogleRouter({ config, supabase, logger = console, fetchImpl = fetc
   // El botón «Desconectar» borra la autorización de Classroom y todas las sesiones
   // del alumno. Como sin sesión ya no hay forma de gestionar el Push desde la app,
   // también borra todas sus suscripciones Web Push (todos los dispositivos).
+  //
+  // Orden (carrera con POST /push/subscriptions, ver app.js):
+  //   1. Barrido previo del Push. Si falla: 500 sin tocar nada más, reintentable.
+  //      Cubre el caso común y las huérfanas de un logout fallido (ITN-54).
+  //   2. Borrar autorización y sesiones. Desde aquí ninguna lectura de sesión es válida.
+  //   3. Barrido final del Push: borra lo que un alta concurrente haya escrito
+  //      antes de este punto. Un alta que escriba después ya ve la sesión borrada
+  //      en su re-chequeo y borra su propia fila. Si este barrido falla, la
+  //      autorización ya no existe y el alumno no puede reintentar: se registra y
+  //      se responde 204 (Desconectar sí ocurrió).
   router.delete("/session", async (req, res) => {
     if (req.get("origin") !== frontend.origin) return res.status(403).json({ error: "origen_no_permitido" });
     try {
       const session = await currentSession(req);
       if (!session) return res.status(401).json({ error: "no_autenticado" });
-      // Primero el Push: si falla, Desconectar se aborta (500) sin tocar la
-      // autorización ni las sesiones, para que el alumno pueda reintentar y no
-      // queden dispositivos recibiendo avisos sin sesión que los controle. Esto
-      // también cubre las huérfanas de un logout con limpieza fallida (ITN-54).
       try {
         const subscriptions = await pushRepo.deleteAllPushSubscriptions(session.userId);
         if (subscriptions > 0) logger.info("push_subscriptions_deleted", { count: subscriptions, step: "disconnect" });
@@ -249,6 +255,12 @@ function authGoogleRouter({ config, supabase, logger = console, fetchImpl = fetc
       const { error: sessionsError } = await supabase.from("google_app_sessions")
         .delete().eq("user_id", session.userId).eq("google_id", session.googleId);
       if (sessionsError) throw sessionsError;
+      try {
+        const late = await pushRepo.deleteAllPushSubscriptions(session.userId);
+        if (late > 0) logger.info("push_subscriptions_deleted", { count: late, step: "disconnect_final" });
+      } catch (error) {
+        logger.warn("push_disconnect_final_cleanup_failed", { error_code: error?.code ?? null, step: "disconnect_final" });
+      }
       clearSessionCookies(res);
       return res.sendStatus(204);
     } catch {

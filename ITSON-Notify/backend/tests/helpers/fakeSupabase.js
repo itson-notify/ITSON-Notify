@@ -246,7 +246,11 @@ class Query {
   }
 
   then(resolve, reject) {
+    // Una pausa armada con db.pauseAt detiene esta consulta antes de ejecutarla;
+    // al soltarla se ejecuta entera de una vez (como una sentencia atómica).
+    const pause = this.db.takePause(this.table, this.op);
     return Promise.resolve()
+      .then(() => (pause ? pause.hold() : null))
       .then(() => this.execute())
       .then(resolve, reject);
   }
@@ -415,6 +419,26 @@ function createFakeSupabase() {
     // Hace fallar la siguiente operación `op` sobre `table`.
     failNext(table, op, code = "XX000") {
       db.failures.push({ table, op, code });
+    },
+    // Concurrencia determinista: detiene la n-ésima operación `op` sobre `table`
+    // contada desde ahora. Devuelve { reached, release }: `reached` se resuelve
+    // cuando la consulta llega a la pausa y `release()` la deja ejecutarse.
+    pauses: [],
+    pauseAt(table, op, nth = 1) {
+      let arrive, release;
+      const reached = new Promise((r) => { arrive = r; });
+      const released = new Promise((r) => { release = r; });
+      db.pauses.push({ table, op, left: nth, hold: () => { arrive(); return released; } });
+      return { reached, release: () => release() };
+    },
+    takePause(table, op) {
+      const i = db.pauses.findIndex((p) => p.table === table && p.op === op);
+      if (i === -1) return null;
+      const p = db.pauses[i];
+      p.left -= 1;
+      if (p.left > 0) return null;
+      db.pauses.splice(i, 1);
+      return p;
     },
     takeFailure(table, op) {
       const i = db.failures.findIndex((f) => f.table === table && f.op === op);

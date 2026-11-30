@@ -139,6 +139,19 @@ function createApp({
     next();
   };
 
+  // Borrado compensatorio del alta: solo la fila que escribió esta sesión
+  // (user_id + endpoint + session_id). Si otra sesión ya reasignó el endpoint,
+  // no la toca. Un fallo se registra solo con error_code: nunca endpoint, correo
+  // ni user_id. No relanza: la respuesta ya es un error.
+  async function compensatePushSubscription(userId, sessionId, endpoint) {
+    try {
+      await notificationRepo.deleteSessionEndpointPushSubscription(userId, sessionId, endpoint);
+      logger.info("push_subscription_compensated", { step: "subscribe" });
+    } catch (err) {
+      logger.warn("push_subscription_compensation_failed", { error_code: err?.code ?? null, step: "subscribe" });
+    }
+  }
+
   app.get("/push/vapid-public-key", requirePush, (req, res) => {
     res.json({ publicKey: config.vapidPublicKey });
   });
@@ -163,9 +176,10 @@ function createApp({
         return res.status(400).json({ error: "suscripcion_invalida" });
       }
 
+      const sessionId = sessionHash(session.sessionId);
       const result = await notificationRepo.savePushSubscription({
         userId: session.userId,
-        sessionId: sessionHash(session.sessionId),
+        sessionId,
         endpoint,
         p256dh,
         auth,
@@ -173,6 +187,28 @@ function createApp({
       });
       if (result?.forbidden) {
         return res.status(403).json({ error: "no_autorizado" });
+      }
+
+      // Re-chequeo tras el upsert: cierra la carrera con Desconectar y con el logout.
+      // Cada paso es una sentencia atómica en Postgres. Alta: S1 lee sesión, S2 upsert,
+      // S3 vuelve a leer. Desconectar: P1 barre Push, R borra autorización y
+      // sesiones, P2 vuelve a barrer Push. Casos:
+      //   - S1 después de R: 401, no hay upsert.
+      //   - S2 antes de P2: P2 borra la fila (todas las del alumno).
+      //   - S2 después de P2: entonces S3 > S2 > P2 > R, S3 ve la sesión borrada y
+      //     el alta borra su propia fila.
+      // Queda huérfana solo si falla P2 o el borrado compensatorio, y ambos se
+      // registran. Supone lecturas sobre el primario (sin réplicas atrasadas).
+      let stillValid = false;
+      try {
+        stillValid = Boolean(await getGoogleSession(req, { config, supabase, now }));
+      } catch (err) {
+        await compensatePushSubscription(session.userId, sessionId, endpoint);
+        throw err;
+      }
+      if (!stillValid) {
+        await compensatePushSubscription(session.userId, sessionId, endpoint);
+        return res.status(401).json({ error: "no_autenticado" });
       }
       res.status(201).json({ status: "subscribed" });
     } catch (err) {

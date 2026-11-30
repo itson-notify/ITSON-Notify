@@ -650,17 +650,46 @@ las suscripciones de esa sesión y la propia fila:
   destinatarios. La purga **falla cerrado**: si no puede leer las marcas o borrar las suscripciones, ese aviso no
   se envía a **ningún** dispositivo del alumno, queda `failed` en `notifications_log` y se reintenta en la
   siguiente corrida (hasta 5 intentos). Nunca se envía a una suscripción huérfana.
-- **En Desconectar.** Borrar la autorización arrastra en cascada las sesiones (migración 008), incluidas las
-  marcadas, así que primero se purgan. Si la purga falla, Desconectar responde 500 sin borrar nada
-  (`push_orphan_purge_failed`) y se puede reintentar.
+- **En Desconectar.** Desconectar borra **todas** las suscripciones del alumno (ver abajo), lo que incluye las
+  de sesiones marcadas.
 
 Todos los lectores de `google_app_sessions` pasan por `createSessionReader`, que trata una sesión con
 `revoked_at` como cerrada: `/auth/google/session`, Desconectar, logout, `/api/*` (incluido
 `/api/credentials`) y `/push/subscriptions`. `/internal/credentials` usa `x-api-key` y no lee sesiones.
 
-La purga solo toca sesiones marcadas: Desconectar borra sesiones sin marcarlas y conserva el Push de todos los
-dispositivos, y las filas con `session_id` null no coinciden nunca. Los logs solo llevan códigos y conteos
-(`push_orphans_purged` con `count`, `push_orphan_purge_failed` con `error_code`).
+La purga solo toca sesiones marcadas, y las filas con `session_id` null no coinciden nunca. Los logs solo llevan
+códigos y conteos (`push_orphans_purged` con `count`, `push_orphan_purge_failed` con `error_code`).
+
+**Desconectar y Web Push.** `DELETE /auth/google/session` borra la autorización, todas las sesiones del alumno y
+todas sus suscripciones Push (todos los dispositivos, también las de `session_id` null). Sin sesión no habría forma
+de apagar el Push desde la app. Orden, para cerrar la carrera con un alta concurrente en `POST /push/subscriptions`:
+
+1. Barrido previo del Push. Si falla, responde 500 sin borrar nada (`push_disconnect_cleanup_failed`) y se puede
+   reintentar.
+2. Borra la autorización y las sesiones.
+3. Barrido final del Push, para lo que un alta concurrente haya escrito antes del paso 2. Si falla, la autorización
+   ya no existe y el alumno no puede reintentar: registra `push_disconnect_final_cleanup_failed` y responde 204.
+
+`POST /push/subscriptions` valida la sesión, hace el upsert y **vuelve a leer la sesión**. Si ya no es válida
+(Desconectar o logout en medio), borra solo su propia fila (`user_id` + `endpoint` + `session_id`, así que no toca
+un endpoint que otra sesión ya reasignó) y responde 401; si la relectura falla, compensa igual y responde 500. Un
+fallo del compensatorio se registra como `push_subscription_compensation_failed` (solo `error_code`). Cualquier
+intercalado termina sin fila salvo que fallen el barrido final o el compensatorio; esas filas las cubre
+[el plan de saneamiento](../docs/database/saneamiento-push-huerfanas.md). Supone que las lecturas van al primario,
+como hace hoy PostgREST en Supabase; con réplicas de lectura atrasadas el re-chequeo dejaría de ser fiable.
+
+Lo que **no** cubre: la purga previa al envío solo borra el Push de sesiones marcadas. Si queda una huérfana por uno
+de esos dos fallos, el envío la usaría hasta que el endpoint responda 404/410 o se sanee. Cubrirlo en el envío
+exigiría filtrar las suscripciones por alumnos con `google_authorizations` (no por sesión activa: las sesiones
+caducan a las 24 h y el Push debe seguir llegando), y eso no está en este cambio.
+
+**Avisos en vuelo.** Borrar una suscripción solo impide envíos nuevos. Un aviso que ya se entregó al servicio push
+del navegador (Google, Mozilla, Apple) puede llegar al dispositivo después de Desconectar: no hay forma de
+retirarlo.
+
+**Despliegue y rollback.** Sin migraciones ni variables nuevas: se despliega y se revierte con el commit. Revertir
+vuelve al comportamiento anterior (Desconectar conservaba el Push) y reabre la carrera; las filas que queden por eso
+se sanean con el mismo plan. Ni el despliegue ni el rollback retiran avisos que ya estaban en el servicio push.
 
 Riesgo residual: la marca cubre el borrado por sesión, no el borrado por `endpoint` del body. Una suscripción
 ligada a otra sesión del mismo navegador, o con `session_id` null, puede quedar huérfana si fallan la baja del

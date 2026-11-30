@@ -191,6 +191,20 @@ function createNotificationRepository(supabase) {
     );
   }
 
+  // Borrado compensatorio del alta (POST /push/subscriptions): solo la fila de
+  // este endpoint que sigue ligada a esta sesión y a este alumno.
+  async function deleteSessionEndpointPushSubscription(userId, sessionId, endpoint) {
+    check(
+      "push_subscriptions",
+      await supabase
+        .from("push_subscriptions")
+        .delete()
+        .eq("user_id", userId)
+        .eq("session_id", sessionId)
+        .eq("endpoint", endpoint),
+    );
+  }
+
   // Desconectar Classroom: borra todas las suscripciones Web Push del alumno, en
   // todos sus dispositivos y también las de session_id null. Devuelve cuántas
   // borró. 42P01 (falta la 009): no hay suscripciones -> 0. Cualquier otro error
@@ -254,6 +268,7 @@ function createNotificationRepository(supabase) {
     listPushSubscriptions,
     deletePushSubscription,
     deleteSessionPushSubscriptions,
+    deleteSessionEndpointPushSubscription,
     deleteAllPushSubscriptions,
     purgeRevokedPushSubscriptions,
   };
