@@ -31,6 +31,7 @@ function filterQuery(map, key, run) {
   const query = {
     eq(col, value) { filters.push(row => row[col] === value); return query; },
     in(col, values) { filters.push(row => values.includes(row[col])); return query; },
+    is(col, value) { assert.equal(value, null); filters.push(row => row[col] == null); return query; },
     not(col, op, value) {
       assert.equal(op, 'is'); assert.equal(value, null);
       filters.push(row => row[col] != null); return query;
@@ -72,6 +73,7 @@ function makeDb() {
         },
       };
       if (table === 'push_subscriptions') return {
+        select() { return filterQuery(pushSubscriptions, 'endpoint', rows => ({ data: rows, error: null })); },
         delete() {
           return filterQuery(pushSubscriptions, 'endpoint', rows => {
             for (const row of rows) pushSubscriptions.delete(row.endpoint);
@@ -90,12 +92,7 @@ function makeDb() {
         } }; } }; },
       };
       if (table === 'google_authorizations') return {
-        select() { return { eq(field, value) { return { async maybeSingle() {
-          let row = null;
-          if (field === 'google_id') row = grants.get(value) || null;
-          if (field === 'user_id') row = [...grants.values()].find(item => item.user_id === value) || null;
-          return { data: row, error: null };
-        } }; } }; },
+        select() { return filterQuery(grants, 'google_id', rows => ({ data: rows, error: null })); },
         async insert(row) { grants.set(row.google_id, { ...row }); return { error: null }; },
         update(row) { return { async eq(field, value) {
           const previous = grants.get(value);
@@ -103,17 +100,12 @@ function makeDb() {
           grants.set(value, { ...previous, ...row });
           return { error: null };
         } }; },
+        // Desconectar borra la autorización con condición (user_id, google_id, updated_at).
         delete() {
-          const filters = {};
-          const query = {
-            eq(key, value) { filters[key] = value; return query; },
-            then(resolve, reject) {
-              const row = [...grants.values()].find(item => item.user_id === filters.user_id && item.google_id === filters.google_id);
-              if (row) { grants.delete(row.google_id); deletions++; }
-              return Promise.resolve({ error: null }).then(resolve, reject);
-            },
-          };
-          return query;
+          return filterQuery(grants, 'google_id', rows => {
+            for (const row of rows) { grants.delete(row.google_id); deletions++; }
+            return { data: rows, error: null };
+          });
         },
       };
       throw new Error(`Tabla inesperada: ${table}`);
@@ -199,7 +191,7 @@ describe('Rutas /auth/google', () => {
     assert.equal(res.status, 403);
     assert.equal(db.grants.size, 1);
   });
-  it('elimina la autorización al desconectar Classroom sin desactivar suscripciones Push', async () => {
+  it('elimina la autorización y las suscripciones Push del alumno al desconectar Classroom', async () => {
     const db = makeDb();
     db.grants.set('g1', { google_id: 'g1', user_id: 'u1', email: 'a@gmail.com' });
     db.pushSubscriptions.set('https://fcm.test/telefono', {
@@ -211,7 +203,7 @@ describe('Rutas /auth/google', () => {
     assert.equal(res.status, 204);
     assert.equal(db.grants.size, 0);
     assert.equal(db.deletions, 1);
-    assert.equal(db.pushSubscriptions.size, 1);
+    assert.equal(db.pushSubscriptions.size, 0);
     assert.match(res.headers['set-cookie'].join(';'), /itn41_google_session=/);
     assert.ok(cookiePaths(res.headers['set-cookie'], 'itn41_google_session').includes('/'));
   });

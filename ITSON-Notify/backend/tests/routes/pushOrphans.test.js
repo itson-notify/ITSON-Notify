@@ -165,7 +165,7 @@ describe("ITN-54 - Push huérfano tras un logout con limpieza fallida", () => {
     assert.equal(revocadas().length, 0);
   });
 
-  test("la purga no toca filas con session_id null ni un endpoint que una sesión nueva volvió a suscribir", async () => {
+  test("la purga no toca filas con session_id null ni un endpoint que una sesión nueva volvió a suscribir; el envío omite la de session_id null", async () => {
     const { laptop } = await logoutLaptopConLimpiezaFallida();
     // Fila heredada sin sesión (valor por defecto de savePushSubscription).
     await pushRepo.savePushSubscription({ userId, endpoint: "https://fcm.test/heredada", p256dh: "p", auth: "a" });
@@ -177,39 +177,42 @@ describe("ITN-54 - Push huérfano tras un logout con limpieza fallida", () => {
     const { entregas, enviar } = canal();
     await enviar();
 
-    assert.deepEqual(entregas.sort(), ["https://fcm.test/heredada", LAPTOP, TELEFONO]);
+    // La fila heredada (session_id null) se conserva pero no recibe envíos.
+    assert.deepEqual(entregas.sort(), [LAPTOP, TELEFONO]);
     assert.deepEqual(endpoints(), ["https://fcm.test/heredada", LAPTOP, TELEFONO]);
     assert.equal(db.tables.google_app_sessions.some((s) => s.id === laptop.hash), false);
   });
 
-  test("Desconectar después de un logout con limpieza fallida purga la huérfana antes del cascade y conserva el Push", async () => {
+  test("Desconectar después de un logout con limpieza fallida borra la huérfana y el resto del Push del alumno", async () => {
     const { telefono } = await logoutLaptopConLimpiezaFallida();
 
     assert.equal((await desconectar(telefono.cookie)).status, 204);
     assert.equal(db.tables.google_authorizations.length, 0);
     assert.equal(db.tables.google_app_sessions.length, 0);
-    // La huérfana se purgó; el teléfono sigue suscrito aunque Desconectar borró su sesión.
-    assert.deepEqual(endpoints(), [TELEFONO]);
+    // Sin sesiones no queda forma de gestionar el Push: no se conserva ningún dispositivo.
+    assert.deepEqual(endpoints(), []);
 
     const { entregas, enviar } = canal();
-    await enviar();
-    assert.deepEqual(entregas, [TELEFONO]);
+    await assert.rejects(enviar(), /sin autorización de Google/);
+    assert.deepEqual(entregas, []);
   });
 
-  test("si la purga falla en Desconectar, responde 500 y no borra la autorización ni las marcas", async () => {
+  test("si falla borrar el Push en Desconectar, responde 500 y no borra la autorización, las sesiones ni las marcas", async () => {
     const { laptop, telefono } = await logoutLaptopConLimpiezaFallida();
+    const sesionesAntes = db.tables.google_app_sessions.length;
 
     db.failNext("push_subscriptions", "delete");
     const res = await desconectar(telefono.cookie);
     assert.equal(res.status, 500);
     assert.deepEqual(res.body, { error: "error_interno" });
     assert.equal(db.tables.google_authorizations.length, 1);
+    assert.equal(db.tables.google_app_sessions.length, sesionesAntes);
     assert.deepEqual(revocadas().map((s) => s.id), [laptop.hash]);
     assert.deepEqual(endpoints(), [LAPTOP, TELEFONO]);
 
-    // Al reintentar, se purga y Desconectar termina.
+    // Al reintentar, se borra el Push y Desconectar termina.
     assert.equal((await desconectar(telefono.cookie)).status, 204);
-    assert.deepEqual(endpoints(), [TELEFONO]);
+    assert.deepEqual(endpoints(), []);
   });
 
   test("sin la migración 011 (42703 en el update) el logout vuelve a borrar la sesión y responde 204", async () => {
@@ -232,8 +235,8 @@ describe("ITN-54 - Push huérfano tras un logout con limpieza fallida", () => {
 
     const texto = logs.join("\n");
     assert.ok(texto.includes('"push_cleanup_failed"'));
-    assert.ok(texto.includes('"push_orphan_purge_failed"'));
-    assert.ok(texto.includes('"push_orphans_purged"'));
+    assert.ok(texto.includes('"push_disconnect_cleanup_failed"'));
+    assert.ok(texto.includes('"push_subscriptions_deleted"'));
     for (const privado of [LAPTOP, TELEFONO, EMAIL, userId, "fcm.test"]) {
       assert.equal(texto.includes(privado), false, privado);
     }

@@ -133,6 +133,7 @@ const ERROR_CODE_WHITELIST = new Set([
   "push_service_rejected",
   "push_ambiguous_network",
   "push_purge_failed",
+  "push_recipients_lookup_failed",
   "channel_unconfigured",
   "channel_send_failed",
   "untyped_transport_error",
@@ -401,13 +402,15 @@ function createClassroomEmailTransport({
   };
 }
 
-// Adaptador tipado de Web Push con tag por evento y purga de sesiones revocadas.
+// Adaptador tipado de Web Push con tag por evento. Envía solo a las suscripciones
+// válidas (pushRepo.listDeliverablePushSubscriptions, la misma que calificaciones).
 function createClassroomWebPushTransport({
   vapidPublicKey,
   vapidPrivateKey,
   vapidSubject = "mailto:notificaciones@itson.edu.mx",
   pushRepo,
   webpushImpl,
+  logger = null,
 } = {}) {
   if (!pushRepo) throw new Error("createClassroomWebPushTransport requiere pushRepo");
   const wp = webpushImpl ?? require("web-push");
@@ -422,13 +425,22 @@ function createClassroomWebPushTransport({
         return { status: "not_accepted", permanent: true, errorCode: "transport_invalid_outcome" };
       }
 
+      // Falla cerrado: sin poder leer destinatarios no se envía y se reintenta.
+      let recipients;
       try {
-        await pushRepo.purgeRevokedPushSubscriptions(userId);
-      } catch {
-        return { status: "not_accepted", permanent: false, errorCode: "push_purge_failed" };
+        recipients = await pushRepo.listDeliverablePushSubscriptions(userId);
+      } catch (err) {
+        logger?.warn?.("push_recipients_lookup_failed", { error_code: err?.code ?? null, step: "classroom" });
+        return { status: "not_accepted", permanent: false, errorCode: "push_recipients_lookup_failed" };
       }
-
-      const subs = await pushRepo.listPushSubscriptions(userId);
+      if (!recipients?.authorized) {
+        logger?.warn?.("push_recipients_blocked", { error_code: "authorization_revoked", step: "classroom" });
+        return { status: "blocked", errorCode: "authorization_revoked" };
+      }
+      if (recipients.skipped > 0) {
+        logger?.info?.("push_recipients_filtered", { count: recipients.skipped, step: "classroom" });
+      }
+      const subs = recipients.subscriptions;
       if (!Array.isArray(subs) || subs.length === 0) {
         return { status: "blocked", errorCode: "push_no_subscriptions" };
       }
@@ -553,6 +565,7 @@ function buildClassroomTransports({
   transports,
   fetchImpl,
   webpushImpl,
+  logger = null,
 } = {}) {
   if (transports && (transports.email || transports.web_push)) {
     return transports;
@@ -580,6 +593,7 @@ function buildClassroomTransports({
         vapidSubject: config?.vapidSubject || env?.VAPID_SUBJECT || "mailto:notificaciones@itson.edu.mx",
         pushRepo,
         webpushImpl,
+        logger,
       });
     } catch {
       // Si las llaves VAPID son inválidas, se omite web_push sin tumbar el proceso.

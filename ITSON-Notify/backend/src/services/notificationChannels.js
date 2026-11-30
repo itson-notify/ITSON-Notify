@@ -90,14 +90,16 @@ function emailChannel({ apiKey, from, overrideTo, emailRepo, fetchImpl = fetch }
   };
 }
 
-// Envía el aviso por Web Push a los dispositivos suscritos del usuario, después
-// de purgar los de sesiones revocadas (ITN-54). Si un endpoint responde 404 o 410 (suscripción vencida o revocada), se borra.
+// Envía el aviso por Web Push solo a las suscripciones válidas del alumno
+// (pushRepo.listDeliverablePushSubscriptions: autorización de Google y sesión
+// existente sin revocar). Si un endpoint responde 404 o 410 (suscripción vencida o revocada), se borra.
 function webPushChannel({
   vapidPublicKey,
   vapidPrivateKey,
   vapidSubject = "mailto:notificaciones@itson.edu.mx",
   pushRepo,
   webpushImpl,
+  logger = null,
 }) {
   const wp = webpushImpl ?? require("web-push");
   wp.setVapidDetails(vapidSubject, vapidPublicKey, vapidPrivateKey);
@@ -106,12 +108,25 @@ function webPushChannel({
     name: "web_push",
     async send(message, { userId, gradeChangeId } = {}) {
       if (!userId) throw new Error("webPushChannel requiere userId");
-      // ITN-54: antes de elegir destinatarios, purga el Push de las sesiones que el
-      // logout marcó como revocadas. Falla cerrado: si la purga lanza, no se envía
-      // a ningún dispositivo y el aviso queda failed para el siguiente reintento.
-      await pushRepo.purgeRevokedPushSubscriptions(userId);
-      const subs = await pushRepo.listPushSubscriptions(userId);
-      if (!subs || subs.length === 0) {
+      // Falla cerrado: si la lectura de destinatarios lanza (purga ITN-54,
+      // autorización, suscripciones o sesiones), no se envía a ningún dispositivo
+      // y el aviso queda failed para el siguiente reintento. Solo se registra el código.
+      let recipients;
+      try {
+        recipients = await pushRepo.listDeliverablePushSubscriptions(userId);
+      } catch (err) {
+        logger?.warn("push_recipients_lookup_failed", { error_code: err?.code ?? null, step: "grades" });
+        throw new Error("No se pudieron leer los destinatarios Web Push");
+      }
+      if (!recipients.authorized) {
+        logger?.warn("push_recipients_blocked", { error_code: "push_no_authorization", step: "grades" });
+        throw new Error("Usuario sin autorización de Google");
+      }
+      if (recipients.skipped > 0) {
+        logger?.info("push_recipients_filtered", { count: recipients.skipped, step: "grades" });
+      }
+      const subs = recipients.subscriptions;
+      if (subs.length === 0) {
         throw new Error("Usuario sin suscripciones Web Push");
       }
 
@@ -197,6 +212,7 @@ function buildChannels({
           vapidSubject: env.VAPID_SUBJECT || "mailto:notificaciones@itson.edu.mx",
           pushRepo,
           webpushImpl,
+          logger,
         }),
       );
     } catch {

@@ -29,8 +29,11 @@ function createSessionReader({ secret, supabase, now = Date.now }) {
       .select("*").eq("id", sessionHash(session.sessionId)).maybeSingle();
     if (error) throw error;
     // ITN-54: el logout marca la sesión con revoked_at en lugar de borrarla.
+    // createdAt: antigüedad de la sesión, para que un alta vieja no reemplace la
+    // suscripción de una sesión más nueva del mismo endpoint (escenario B).
     return data && !data.revoked_at && data.user_id === session.userId &&
-      data.google_id === session.googleId && Date.parse(data.expires_at) > now() ? session : null;
+      data.google_id === session.googleId && Date.parse(data.expires_at) > now()
+      ? { ...session, createdAt: data.created_at ?? null } : null;
   };
 }
 

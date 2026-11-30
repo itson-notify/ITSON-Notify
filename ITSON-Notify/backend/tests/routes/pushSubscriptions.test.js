@@ -24,6 +24,12 @@ function crearSesion(
   if (!db.tables.app_users.some((u) => u.id === userId)) {
     db.tables.app_users.push({ id: userId, email });
   }
+  // Como en la 008: una sesión siempre cuelga de una autorización (FK google_id).
+  if (!db.tables.google_authorizations.some((a) => a.user_id === userId)) {
+    db.tables.google_authorizations.push({
+      user_id: userId, google_id: googleId, email, scope: "classroom", refresh_token: "token-cifrado",
+    });
+  }
   db.tables.google_app_sessions.push({
     id: crypto.createHash("sha256").update(sessionId).digest("hex"),
     user_id: userId,
@@ -248,15 +254,7 @@ describe("Rutas y ciclo de vida de Suscripciones Web Push", () => {
     assert.strictEqual(entregas[0].payload.body, "Cálculo: 90 a 95.");
   });
 
-  test("Desconectar Google Classroom (DELETE /auth/google/session) no desactiva Push de calificaciones ni de otros dispositivos", async () => {
-    db.tables.google_authorizations.push({
-      user_id: userId,
-      google_id: googleId,
-      email: "alumno@potros.itson.edu.mx",
-      scope: "classroom",
-      refresh_token: "token-cifrado",
-    });
-
+  test("Desconectar Google Classroom (DELETE /auth/google/session) borra el Push del alumno en todos sus dispositivos y ya no recibe avisos", async () => {
     const sesionTelefono = crearSesion(db, secret, { userId, googleId });
 
     await request(app)
@@ -284,8 +282,8 @@ describe("Rutas y ciclo de vida de Suscripciones Web Push", () => {
     assert.strictEqual(disconnectRes.status, 204);
     assert.strictEqual(db.tables.google_authorizations.length, 0);
 
-    // Las suscripciones Web Push en laptop y teléfono siguen activas para calificaciones
-    assert.strictEqual(db.tables.push_subscriptions.length, 2);
+    // Sin sesión ya no hay forma de gestionar el Push: se borran laptop y teléfono
+    assert.strictEqual(db.tables.push_subscriptions.length, 0);
 
     const entregas = [];
     const channel = webPushChannel({
@@ -298,11 +296,14 @@ describe("Rutas y ciclo de vida de Suscripciones Web Push", () => {
       },
     });
 
-    await channel.send(
-      { subject: "ITSON Notify: cambio de calificación", text: "Base de Datos: 85 a 92." },
-      { userId, gradeChangeId: "gc-calif" },
+    await assert.rejects(
+      channel.send(
+        { subject: "ITSON Notify: cambio de calificación", text: "Base de Datos: 85 a 92." },
+        { userId, gradeChangeId: "gc-calif" },
+      ),
+      /sin autorización de Google/,
     );
-    assert.strictEqual(entregas.length, 2);
+    assert.strictEqual(entregas.length, 0);
   });
 
   test("Flujo A -> logout -> B en el mismo navegador: B no recibe alertas privadas del alumno A", async () => {
@@ -409,18 +410,21 @@ describe("Rutas y ciclo de vida de Suscripciones Web Push", () => {
 
     await pushRepo.savePushSubscription({
       userId,
+      sessionId: crypto.createHash("sha256").update(sessionId).digest("hex"),
       endpoint: "https://fcm.test/valido",
       p256dh: "k1",
       auth: "a1",
     });
     await pushRepo.savePushSubscription({
       userId,
+      sessionId: crypto.createHash("sha256").update(sessionId).digest("hex"),
       endpoint: "https://fcm.test/no-encontrado-404",
       p256dh: "k2",
       auth: "a2",
     });
     await pushRepo.savePushSubscription({
       userId,
+      sessionId: crypto.createHash("sha256").update(sessionId).digest("hex"),
       endpoint: "https://fcm.test/vencido-410",
       p256dh: "k3",
       auth: "a3",
@@ -488,6 +492,7 @@ describe("Rutas y ciclo de vida de Suscripciones Web Push", () => {
   test("Si todos los endpoints responden 410, se depuran y el envío se registra como fallido", async () => {
     await pushRepo.savePushSubscription({
       userId,
+      sessionId: crypto.createHash("sha256").update(sessionId).digest("hex"),
       endpoint: "https://fcm.test/unico-vencido-410",
       p256dh: "k1",
       auth: "a1",
