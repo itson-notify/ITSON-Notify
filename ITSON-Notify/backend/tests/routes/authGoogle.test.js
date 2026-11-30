@@ -330,6 +330,74 @@ describe('ITN-41 - integración con ITN-40 y sesiones revocables', () => {
     assert.equal(returned.searchParams.get('from'), 'settings');
     assert.equal(result.headers['cache-control'], 'no-store');
   });
+
+  // La app vive en /app ("/" es la página pública de inicio). El retorno de Google conserva
+  // la ruta y los parámetros; CORS y Origin comparan solo el origen de FRONTEND_URL.
+  const APP_URL = 'https://itn-app.test/app';
+  const APP_ORIGIN = 'https://itn-app.test';
+  const appEnv = { ...baseEnv, FRONTEND_URL: APP_URL,
+    GOOGLE_REDIRECT_URI: 'https://backend.test/auth/google/callback', GOOGLE_COOKIE_SAME_SITE: 'none' };
+
+  it('FRONTEND_URL con /app: el login exitoso regresa a /app?classroom=auth_success&from=...', async () => {
+    const { privateKey, publicKey } = crypto.generateKeyPairSync('rsa', { modulusLength: 2048 });
+    const jwk = { ...publicKey.export({ format: 'jwk' }), kid: 'kid-app', use: 'sig', alg: 'RS256' };
+    let nonce;
+    const idToken = () => {
+      const seconds = Math.floor(Date.now() / 1000);
+      const signed = `${b64({ alg: 'RS256', kid: 'kid-app' })}.${b64({
+        iss: 'https://accounts.google.com', aud: 'test-client', sub: 'google-app', email: 'alumno@gmail.com',
+        email_verified: true, nonce, iat: seconds - 5, exp: seconds + 3600 })}`;
+      return `${signed}.${crypto.sign('RSA-SHA256', Buffer.from(signed), privateKey).toString('base64url')}`;
+    };
+    const fetchImpl = async url => {
+      if (url === 'https://oauth2.googleapis.com/token') {
+        return { ok: true, json: async () => ({ id_token: idToken(), access_token: 'access', refresh_token: 'refresh', scope: CLASSROOM_SCOPE }) };
+      }
+      if (url === 'https://www.googleapis.com/oauth2/v3/certs') return { ok: true, json: async () => ({ keys: [jwk] }) };
+      throw new Error('URL Google no esperada');
+    };
+    for (const from of ['onboarding', 'settings']) {
+      const { app } = appFor({ cfg: loadConfig(appEnv), fetchImpl });
+      const agent = request.agent(app);
+      const start = await agent.get(`/auth/google?from=${from}`);
+      nonce = new URL(start.headers.location).searchParams.get('state');
+      // supertest no envía cookies Secure por http: se pasa la del state a mano.
+      const stateCookie = start.headers['set-cookie'].find(c => c.startsWith('itn41_google_state=')).split(';')[0];
+      const result = await agent.get(`/auth/google/callback?code=code&state=${encodeURIComponent(nonce)}`).set('Cookie', stateCookie);
+      assert.equal(result.status, 302);
+      assert.equal(result.headers.location, `${APP_URL}?classroom=auth_success&from=${from}`);
+    }
+  });
+
+  it('FRONTEND_URL con /app: CORS responde con el origen, sin la ruta', async () => {
+    const app = createApp({ config: loadConfig(appEnv), supabase: makeDb(), logger });
+    for (const path of ['/auth/google/logout', '/auth/google/session', '/api/notifications/read-all', '/push/subscriptions']) {
+      const preflight = await request(app).options(path).set('Origin', APP_ORIGIN);
+      assert.equal(preflight.status, 204, path);
+      assert.equal(preflight.headers['access-control-allow-origin'], APP_ORIGIN, path);
+      assert.equal(preflight.headers['access-control-allow-credentials'], 'true', path);
+    }
+  });
+
+  it('FRONTEND_URL con /app: las escrituras aceptan el origen de la app y rechazan otro', async () => {
+    const db = makeDb();
+    db.grants.set('g1', { google_id: 'g1', user_id: 'u1', email: 'a@gmail.com' });
+    const app = createApp({ config: loadConfig(appEnv), supabase: db, logger });
+    const other = 'https://otro-sitio.test';
+    // Otro origen: 403 antes de mirar la sesión, en las cuatro superficies.
+    assert.equal((await request(app).post('/auth/google/logout').set('Origin', other)).status, 403);
+    assert.equal((await request(app).delete('/auth/google/session').set('Origin', other).set('Cookie', sessionCookie())).status, 403);
+    assert.equal((await request(app).post('/api/notifications/read-all').set('Origin', other)).status, 403);
+    assert.equal((await request(app).delete('/push/subscriptions').set('Origin', other)).status, 403);
+    assert.equal(db.grants.size, 1);
+    // Origen de la app: pasan la comprobación (sin sesión, 401; logout sin sesión, 204).
+    assert.equal((await request(app).post('/auth/google/logout').set('Origin', APP_ORIGIN)).status, 204);
+    assert.equal((await request(app).post('/api/notifications/read-all').set('Origin', APP_ORIGIN)).status, 401);
+    assert.equal((await request(app).delete('/push/subscriptions').set('Origin', APP_ORIGIN)).status, 401);
+    const disconnect = await request(app).delete('/auth/google/session').set('Origin', APP_ORIGIN).set('Cookie', sessionCookie());
+    assert.equal(disconnect.status, 204);
+    assert.equal(db.grants.size, 0);
+  });
   it('rechaza state alterado o caducado sin contactar a Google', async () => {
     const { app } = appFor();
     for (const pending of [

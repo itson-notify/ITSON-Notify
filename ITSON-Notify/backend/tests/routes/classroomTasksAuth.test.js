@@ -34,16 +34,16 @@ function idToken({ sub, nonce, email = "alumna@example.test" }) {
   return `${signed}.${crypto.sign("RSA-SHA256", Buffer.from(signed), privateKey).toString("base64url")}`;
 }
 
-function config(enabled = true) {
+function config(enabled = true, frontendUrl = FRONTEND) {
   return {
     internalApiKey: API_KEY, credentialsEncryptionKey: CREDENTIALS_KEY, googleAuthSecret: SECRET,
-    frontendUrl: FRONTEND, classroomTasksAuthEnabled: enabled,
+    frontendUrl, classroomTasksAuthEnabled: enabled,
     googleOAuth: { enabled: true, clientId: "test-client", clientSecret: "test-secret",
       redirectUri: "http://localhost:3000/auth/google/callback", scopes: [CLASSROOM_SCOPE] },
   };
 }
 
-function setup({ enabled = true, scope = BASE_SCOPE, status = "active", google = {} } = {}) {
+function setup({ enabled = true, scope = BASE_SCOPE, status = "active", google = {}, frontendUrl = FRONTEND } = {}) {
   const db = createFakeSupabase();
   const logs = [];
   const logger = createLogger(line => logs.push(line));
@@ -79,9 +79,9 @@ function setup({ enabled = true, scope = BASE_SCOPE, status = "active", google =
   };
   installRpcs(db);
   const auth = express();
-  auth.use("/auth/google", authGoogleRouter({ config: config(enabled), supabase: db.client, logger, fetchImpl }));
-  const api = createApp({ config: config(enabled), supabase: db.client, logger, channels: [] });
-  return { db, logs, auth, api, exchange };
+  auth.use("/auth/google", authGoogleRouter({ config: config(enabled, frontendUrl), supabase: db.client, logger, fetchImpl }));
+  const api = createApp({ config: config(enabled, frontendUrl), supabase: db.client, logger, channels: [] });
+  return { db, logs, auth, api, exchange, frontendOrigin: new URL(frontendUrl).origin };
 }
 
 // Simula las funciones de la 018 con su misma semántica (validaciones, regla de
@@ -161,8 +161,9 @@ async function callback(ctx, { agent, state }, query, who = ALUMNA) {
   const res = await agent.get(`/auth/google/callback?state=${encodeURIComponent(state)}&${query}`).set("Cookie", cookie(who));
   assert.equal(res.status, 302);
   const url = new URL(res.headers.location);
-  assert.equal(url.origin, FRONTEND);
+  assert.equal(url.origin, ctx.frontendOrigin);
   assert.equal(url.searchParams.get("from"), "settings");
+  ctx.lastReturn = url;
   return url.searchParams.get("tareas");
 }
 
@@ -685,5 +686,50 @@ describe("ITN-43c 018 con ambos nombres del permiso de tareas", () => {
   }
   it("activate no añade el nombre canónico por su cuenta", () => {
     assert.equal(body("activate_classroom_tasks").includes("array[work_scope]"), false);
+  });
+});
+
+// La app vive en /app ("/" es la página pública de inicio): FRONTEND_URL termina en /app.
+// El retorno del consentimiento de tareas conserva esa ruta y las comprobaciones de
+// origen comparan solo el origen (los navegadores nunca mandan la ruta en Origin).
+describe("ITN-43c con FRONTEND_URL terminado en /app", () => {
+  const APP_URL = "https://itn-app.test/app";
+  const APP_ORIGIN = "https://itn-app.test";
+
+  it("la concesión regresa a /app con tareas=ok y from=settings", async () => {
+    const ctx = setup({ frontendUrl: APP_URL });
+    const flow = await start(ctx);
+    assert.equal(await callback(ctx, flow, "code=codigo-43c"), "ok");
+    assert.equal(ctx.lastReturn.href, `${APP_URL}?tareas=ok&from=settings`);
+  });
+
+  it("el rechazo también regresa a /app, con tareas=rechazada", async () => {
+    const ctx = setup({ frontendUrl: APP_URL });
+    const flow = await start(ctx);
+    assert.equal(await callback(ctx, flow, "error=access_denied"), "rechazada");
+    assert.equal(ctx.lastReturn.pathname, "/app");
+  });
+
+  it("el inicio acepta el Origin y el Referer de la app y rechaza otro sitio", async () => {
+    const ctx = setup({ frontendUrl: APP_URL });
+    const begin = req => req.set("Cookie", cookie(ALUMNA));
+    const origin = await begin(request(ctx.auth).get("/auth/google/tasks")).set("Origin", APP_ORIGIN);
+    const referer = await begin(request(ctx.auth).get("/auth/google/tasks"))
+      .set("Sec-Fetch-Site", "cross-site").set("Referer", `${APP_URL}?from=settings`);
+    const other = await begin(request(ctx.auth).get("/auth/google/tasks")).set("Origin", "https://otro-sitio.test");
+    assert.equal(origin.status, 302);
+    assert.equal(referer.status, 302);
+    assert.equal(other.status, 403);
+  });
+
+  it("DELETE /api/classroom/tasks-authorization acepta el origen de la app y rechaza otro", async () => {
+    const ctx = setup({ frontendUrl: APP_URL, scope: `${BASE_SCOPE} ${CLASSROOM_WORK_SCOPE}` });
+    const other = await request(ctx.api).delete("/api/classroom/tasks-authorization")
+      .set("Origin", "https://otro-sitio.test").set("Cookie", cookie(ALUMNA));
+    assert.equal(other.status, 403);
+    const ok = await request(ctx.api).delete("/api/classroom/tasks-authorization")
+      .set("Origin", APP_ORIGIN).set("Cookie", cookie(ALUMNA));
+    assert.equal(ok.status, 204);
+    assert.equal(grantOf(ctx.db).scope, BASE_SCOPE);
   });
 });
