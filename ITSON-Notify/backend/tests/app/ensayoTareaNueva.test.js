@@ -84,7 +84,7 @@ function setup({ sinMigracion = false } = {}) {
     const sessionId = "sesion-ensayo";
     db.tables.google_authorizations.push({ user_id: userId, google_id: "google-ensayo", email: EMAIL, scope: "s", refresh_token: "cifrado" });
     db.tables.google_app_sessions.push({ id: sessionHash(sessionId), user_id: userId, google_id: "google-ensayo", expires_at: hora(2) });
-    db.tables.push_subscriptions.push({ id: crypto.randomUUID(), user_id: userId, endpoint: "https://push.example.test/ensayo", p256dh: "k", auth: "a" });
+    db.tables.push_subscriptions.push({ id: crypto.randomUUID(), user_id: userId, session_id: sessionHash(sessionId), endpoint: "https://push.example.test/ensayo", p256dh: "k", auth: "a" });
     const cookie = `itn41_google_session=${encrypt({ userId, googleId: "google-ensayo", sessionId, exp: T0 + 60_000 }, SECRET, "google-session")}`;
     return { userId, cookie };
   }

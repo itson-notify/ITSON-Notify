@@ -99,7 +99,7 @@ describe("Desconectar Classroom y suscripciones Web Push", () => {
     assert.equal(db.tables.google_app_sessions.filter((s) => s.user_id === userId).length, 0);
 
     const { entregas, enviar } = canal();
-    await assert.rejects(enviar(userId), /sin suscripciones/);
+    await assert.rejects(enviar(userId), /sin autorización de Google/);
     assert.deepEqual(entregas, []);
   });
 

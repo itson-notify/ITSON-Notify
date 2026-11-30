@@ -71,6 +71,25 @@ describe("Carrera entre el alta Push y Desconectar", () => {
     return { entregas, enviar };
   }
 
+  // Intenta un aviso por cada canal push (calificaciones y tareas de Classroom)
+  // y devuelve las llamadas al proveedor (web-push simulado).
+  async function intentarAmbosCanales(uid) {
+    const proveedor = [];
+    const webpushImpl = { setVapidDetails: () => {}, sendNotification: async (sub) => { proveedor.push(sub.endpoint); } };
+    const calificacion = await webPushChannel({ vapidPublicKey: vapidKeys.publicKey, vapidPrivateKey: vapidKeys.privateKey, pushRepo, webpushImpl })
+      .send({ subject: "ITSON Notify", text: "Cálculo: 90 a 95." }, { userId: uid, gradeChangeId: "gc-2" })
+      .then(() => "enviado", (e) => e.message);
+    const tareaClassroom = await createClassroomWebPushTransport({ vapidPublicKey: vapidKeys.publicKey, vapidPrivateKey: vapidKeys.privateKey, pushRepo, webpushImpl })
+      .send({ subject: "Tarea nueva", text: "IA: Práctica 3" }, { user_id: uid, event_id: "ev-2" });
+    return { proveedor, calificacion, tareaClassroom };
+  }
+
+  // Simula el callback de OAuth al reconectar: autorización nueva y sesión nueva.
+  function reconectar() {
+    db.tables.google_authorizations.push({ user_id: userId, google_id: GOOGLE_ID, email: EMAIL, scope: "classroom", refresh_token: "cifrado-nuevo" });
+    return sesion();
+  }
+
   beforeEach(() => {
     db = createFakeSupabase();
     secret = crypto.randomBytes(32).toString("hex");
@@ -175,6 +194,12 @@ describe("Carrera entre el alta Push y Desconectar", () => {
     sinDatosPersonales();
     // Huérfana: la cubre el plan de saneamiento (docs/database/saneamiento-push-huerfanas.md).
     assert.deepEqual(endpointsDe(userId), [LAPTOP]);
+
+    // Ningún canal le envía: el alumno ya no tiene autorización. Cero llamadas al proveedor.
+    const r = await intentarAmbosCanales(userId);
+    assert.deepEqual(r.proveedor, []);
+    assert.match(r.calificacion, /sin autorización de Google/);
+    assert.deepEqual(r.tareaClassroom, { status: "blocked", errorCode: "authorization_revoked" });
   });
 
   test("(iv) falla el barrido final de Desconectar: responde 204, registra el evento y queda la fila del alta concurrente", async () => {
@@ -194,6 +219,103 @@ describe("Carrera entre el alta Push y Desconectar", () => {
     assert.equal(fallo?.error_code, "XX000");
     sinDatosPersonales();
     assert.deepEqual(endpointsDe(userId), [LAPTOP]);
+
+    const r = await intentarAmbosCanales(userId);
+    assert.deepEqual(r.proveedor, []);
+    assert.match(r.calificacion, /sin autorización de Google/);
+    assert.deepEqual(r.tareaClassroom, { status: "blocked", errorCode: "authorization_revoked" });
+  });
+
+  test("(iii) y luego reconexión: la huérfana sigue ligada a una sesión borrada y no recibe; el dispositivo nuevo sí", async () => {
+    const laptop = sesion();
+    const telefono = sesion();
+    const upsert = db.pauseAt("push_subscriptions", "upsert");
+    const alta = suscribir(laptop.cookie, LAPTOP);
+    await upsert.reached;
+    assert.equal((await desconectar(telefono.cookie)).status, 204);
+    db.failNext("push_subscriptions", "delete", "XX000");
+    upsert.release();
+    assert.equal((await alta).status, 401);
+    assert.deepEqual(endpointsDe(userId), [LAPTOP]); // huérfana con session_id de la sesión borrada
+
+    const nueva = reconectar();
+    assert.equal((await suscribir(nueva.cookie, TELEFONO)).status, 201);
+
+    const r = await intentarAmbosCanales(userId);
+    assert.deepEqual(r.proveedor, [TELEFONO, TELEFONO]); // un aviso por canal, solo al dispositivo nuevo
+    assert.equal(r.calificacion, "enviado");
+    assert.equal(r.tareaClassroom.status, "accepted");
+  });
+
+  test("(iv) y luego reconexión: la fila del alta concurrente no se reactiva con la sesión nueva", async () => {
+    const laptop = sesion();
+    const telefono = sesion();
+    const borrarAuth = db.pauseAt("google_authorizations", "delete");
+    const baja = desconectar(telefono.cookie);
+    await borrarAuth.reached;
+    assert.equal((await suscribir(laptop.cookie, LAPTOP)).status, 201);
+    db.failNext("push_subscriptions", "delete", "XX000");
+    borrarAuth.release();
+    assert.equal((await baja).status, 204);
+
+    reconectar(); // nueva sesión en otro dispositivo, sin alta Push todavía
+    const r = await intentarAmbosCanales(userId);
+    assert.deepEqual(r.proveedor, []);
+    assert.match(r.calificacion, /sin suscripciones/);
+    assert.deepEqual(r.tareaClassroom, { status: "blocked", errorCode: "push_no_subscriptions" });
+  });
+
+  test("reconexión concurrente: un alta de la sesión vieja que llega después de reconectar se compensa", async () => {
+    const vieja = sesion();
+    const upsert = db.pauseAt("push_subscriptions", "upsert");
+    const alta = suscribir(vieja.cookie, LAPTOP);
+    await upsert.reached;
+    assert.equal((await desconectar(vieja.cookie)).status, 204);
+    const nueva = reconectar();
+    assert.equal((await suscribir(nueva.cookie, TELEFONO)).status, 201);
+
+    upsert.release(); // el alta vieja escribe con la sesión ya borrada
+    assert.equal((await alta).status, 401);
+    assert.deepEqual(endpointsDe(userId), [TELEFONO]);
+    const r = await intentarAmbosCanales(userId);
+    assert.deepEqual(r.proveedor, [TELEFONO, TELEFONO]);
+  });
+
+  test("volver a suscribir el mismo endpoint tras reconectar lo liga a la sesión nueva (alta explícita) y recibe", async () => {
+    const laptop = sesion();
+    const telefono = sesion();
+    const upsert = db.pauseAt("push_subscriptions", "upsert");
+    const alta = suscribir(laptop.cookie, LAPTOP);
+    await upsert.reached;
+    assert.equal((await desconectar(telefono.cookie)).status, 204);
+    db.failNext("push_subscriptions", "delete", "XX000");
+    upsert.release();
+    await alta; // huérfana LAPTOP con la sesión vieja
+
+    const nueva = reconectar();
+    assert.equal((await suscribir(nueva.cookie, LAPTOP)).status, 201);
+    const fila = db.tables.push_subscriptions.find((s) => s.endpoint === LAPTOP);
+    assert.equal(fila.session_id, nueva.hash);
+    const r = await intentarAmbosCanales(userId);
+    assert.deepEqual(r.proveedor, [LAPTOP, LAPTOP]);
+  });
+
+  test("aislamiento: el huérfano de un alumno no recibe y otro alumno válido sí, por los dos canales", async () => {
+    const laptop = sesion();
+    const telefono = sesion();
+    const otra = sesion(otroUserId, "g-otro");
+    assert.equal((await suscribir(otra.cookie, OTRO)).status, 201);
+    const upsert = db.pauseAt("push_subscriptions", "upsert");
+    const alta = suscribir(laptop.cookie, LAPTOP);
+    await upsert.reached;
+    assert.equal((await desconectar(telefono.cookie)).status, 204);
+    db.failNext("push_subscriptions", "delete", "XX000");
+    upsert.release();
+    await alta;
+
+    assert.deepEqual((await intentarAmbosCanales(userId)).proveedor, []);
+    const otro = await intentarAmbosCanales(otroUserId);
+    assert.deepEqual(otro.proveedor, [OTRO, OTRO]);
   });
 
   test("un alta que corre contra el logout de su propio dispositivo se compensa sin tocar los otros dispositivos", async () => {
@@ -250,7 +372,7 @@ describe("Carrera entre el alta Push y Desconectar", () => {
     assert.equal((await desconectar(laptop.cookie)).status, 204);
 
     const { entregas, enviar } = canal();
-    await assert.rejects(enviar(userId), /sin suscripciones/);
+    await assert.rejects(enviar(userId), /sin autorización de Google/);
     assert.deepEqual(entregas, []);
 
     const enviadas = [];
@@ -261,7 +383,7 @@ describe("Carrera entre el alta Push y Desconectar", () => {
       webpushImpl: { setVapidDetails: () => {}, sendNotification: async (sub) => enviadas.push(sub.endpoint) },
     });
     const outcome = await transport.send({ subject: "Tarea nueva", text: "IA: Práctica 3" }, { user_id: userId, event_id: "ev-1" });
-    assert.deepEqual(outcome, { status: "blocked", errorCode: "push_no_subscriptions" });
+    assert.deepEqual(outcome, { status: "blocked", errorCode: "authorization_revoked" });
     assert.deepEqual(enviadas, []);
   });
 });

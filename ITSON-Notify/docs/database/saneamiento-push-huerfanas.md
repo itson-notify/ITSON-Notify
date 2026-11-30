@@ -1,69 +1,81 @@
-# Saneamiento de suscripciones Web Push huérfanas
+# Saneamiento de suscripciones Web Push no válidas
 
-Suscripciones en `push_subscriptions` de alumnos **sin autorización de Google ni sesión activa**. Pueden venir de:
+Desde el filtro de destinatarios (`listDeliverablePushSubscriptions`), los dos canales push (calificaciones y
+tareas de Classroom) solo envían a las suscripciones **válidas**:
 
-- Desconectar antes de este cambio, que conservaba el Push a propósito.
-- Un fallo del barrido final de Desconectar (`push_disconnect_final_cleanup_failed`).
-- Un fallo del borrado compensatorio del alta (`push_subscription_compensation_failed`).
+- El alumno tiene fila en `google_authorizations`, con cualquier `status`.
+- El `session_id` es una sesión existente del mismo alumno y del mismo `google_id`, con `revoked_at is null`.
+  No se mira `expires_at`: el Push sigue llegando cuando la sesión caduca a las 24 h.
 
-La purga previa al envío no las borra (solo toca sesiones marcadas con `revoked_at`), así que siguen recibiendo
-avisos hasta que el endpoint responda 404/410.
+Las demás filas ya no reciben envíos nuevos, pero **no se borran solas**: ocupan la tabla y bloquean el endpoint
+(`unique (endpoint)`) hasta que el mismo navegador vuelva a suscribirse. Este plan las cuenta y, con autorización,
+las borra.
 
 Nada de este documento se ha ejecutado. Requiere las migraciones 008, 009 y 011.
 
-## Criterio
+## De dónde salen
 
-Una suscripción es huérfana si su `user_id`:
+| Categoría | Origen |
+| --- | --- |
+| `sin_autorizacion` | Desconectar antes de este cambio, que conservaba el Push a propósito; un fallo del barrido final de Desconectar (`push_disconnect_final_cleanup_failed`) o del compensatorio del alta (`push_subscription_compensation_failed`). |
+| `sin_session_id` | Filas legacy: la 009 agregó `session_id` con `add column` después de crear la tabla, así que una suscripción hecha antes quedó en null. Desde entonces el backend siempre guarda `session_id`. No se ha comprobado si hay filas así en producción: el conteo de abajo lo dice. |
+| `sesion_inexistente` | `session_id` de una sesión borrada: un logout normal (cuya limpieza Push falló por `endpoint`), un Desconectar con fallo o una sesión de otro alumno o de otro `google_id`. |
+| `sesion_revocada` | Logout con limpieza fallida que la purga ITN-54 aún no procesó. La purga previa al envío las borra. |
 
-1. no tiene fila en `google_authorizations`, **y**
-2. no tiene ninguna sesión en `google_app_sessions` con `revoked_at is null` y `expires_at > now()`.
-
-No se usa "sin sesión activa" por sí solo: las sesiones caducan a las 24 h y el Push de un alumno conectado debe
-seguir llegando aunque no haya abierto la app.
+**Consecuencia para `sin_session_id`:** el dispositivo deja de recibir avisos aunque el alumno siga conectado, y Ajustes
+no lo avisa. Para volver a recibirlos, el alumno tiene que desactivar y volver a activar las notificaciones en ese
+dispositivo. El nuevo alta liga el endpoint a su sesión actual. El frontend no vuelve a suscribirse solo.
 
 ## a) Consulta de solo lectura
 
 Sin datos personales: ni `user_id`, ni `endpoint`, ni llaves, ni `user_agent`.
 
 ```sql
--- SOLO LECTURA. Conteo.
-select count(*)                   as suscripciones,
-       count(distinct ps.user_id) as alumnos
-from public.push_subscriptions ps
-where not exists (select 1 from public.google_authorizations ga where ga.user_id = ps.user_id)
-  and not exists (select 1 from public.google_app_sessions s
-                  where s.user_id = ps.user_id and s.revoked_at is null and s.expires_at > now());
+-- SOLO LECTURA. Conteo por categoría.
+with clasificadas as (
+  select ps.id, ps.user_id, ps.created_at, ps.updated_at,
+    case
+      when ga.user_id is null then 'sin_autorizacion'
+      when ps.session_id is null then 'sin_session_id'
+      when s.id is null then 'sesion_inexistente'
+      when s.revoked_at is not null then 'sesion_revocada'
+      else 'valida'
+    end as categoria
+  from public.push_subscriptions ps
+  left join public.google_authorizations ga on ga.user_id = ps.user_id
+  left join public.google_app_sessions s
+    on s.id = ps.session_id and s.user_id = ps.user_id and s.google_id = ga.google_id
+)
+select categoria, count(*) as suscripciones, count(distinct user_id) as alumnos
+from clasificadas
+group by categoria
+order by categoria;
 
--- SOLO LECTURA. Listado: id de la fila, fechas y si tenía sesión ligada.
-select ps.id,
-       ps.created_at,
-       ps.updated_at,
-       (ps.session_id is null) as sin_session_id
-from public.push_subscriptions ps
-where not exists (select 1 from public.google_authorizations ga where ga.user_id = ps.user_id)
-  and not exists (select 1 from public.google_app_sessions s
-                  where s.user_id = ps.user_id and s.revoked_at is null and s.expires_at > now())
-order by ps.updated_at;
+-- SOLO LECTURA. Listado de las no válidas: id de la fila, fechas y categoría.
+-- (misma CTE "clasificadas")
+select id, created_at, updated_at, categoria
+from clasificadas
+where categoria <> 'valida'
+order by categoria, updated_at;
 ```
 
 ## b) Borrado
 
 > **NO EJECUTAR sin GO de Julián.** Solo en la base que él indique, con la persona que ejecuta y él presentes.
 
+Julián decide qué categorías se borran:
+
+- `sin_autorizacion`, `sesion_inexistente` y `sesion_revocada` no vuelven a ser válidas por sí solas: una sesión
+  nueva tiene otro id, y solo un alta nueva del mismo endpoint reasigna la fila.
+- `sin_session_id` incluye dispositivos de alumnos conectados. Borrarlas no cambia lo que reciben hoy (ya no
+  reciben nada), pero sí quita la fila. **Decisión pendiente de Julián:** borrarlas o dejarlas hasta que se
+  resuscriban.
+
 ### Antes
 
-1. Confirmar que el backend con este cambio ya está desplegado. Si no, Desconectar seguiría dejando filas nuevas.
-2. Correr el **conteo** de (a) y anotar `suscripciones` (N) y `alumnos`.
-3. Anotar el total de la tabla y el de los alumnos que **sí** tienen autorización, que no debe cambiar:
-
-   ```sql
-   select count(*) as total from public.push_subscriptions;
-   select count(*) as con_autorizacion
-   from public.push_subscriptions ps
-   where exists (select 1 from public.google_authorizations ga where ga.user_id = ps.user_id);
-   ```
-
-4. Confirmar que hay copia de seguridad reciente del proyecto.
+1. Confirmar que el backend con el filtro ya está desplegado.
+2. Correr el **conteo** de (a) y anotar el número por categoría.
+3. Confirmar que hay copia de seguridad reciente del proyecto.
 
 ### Sentencia
 
@@ -73,42 +85,41 @@ begin;
 set local lock_timeout = '5s';
 
 delete from public.push_subscriptions ps
-where not exists (select 1 from public.google_authorizations ga where ga.user_id = ps.user_id)
-  and not exists (select 1 from public.google_app_sessions s
-                  where s.user_id = ps.user_id and s.revoked_at is null and s.expires_at > now())
+where ps.id in (
+  select ps2.id
+  from public.push_subscriptions ps2
+  left join public.google_authorizations ga on ga.user_id = ps2.user_id
+  left join public.google_app_sessions s
+    on s.id = ps2.session_id and s.user_id = ps2.user_id and s.google_id = ga.google_id
+  where ga.user_id is null                         -- sin_autorizacion
+     or (ps2.session_id is not null and s.id is null) -- sesion_inexistente
+     or s.revoked_at is not null                   -- sesion_revocada
+     -- or ps2.session_id is null                  -- sin_session_id: solo si Julián lo autoriza
+)
 returning ps.id;
 
--- Revisar que el número de filas devueltas sea N (o menor, si algún alumno se reconectó entretanto).
--- Si es mayor que N o algo no cuadra: rollback;
+-- Revisar que el número de filas devueltas sea la suma de las categorías autorizadas
+-- (o menor, si alguien se reconectó o se resuscribió entretanto).
+-- Si es mayor o algo no cuadra: rollback;
 -- Si cuadra: commit;
 ```
 
-El criterio se vuelve a evaluar dentro del `delete`, así que un alumno que se reconecte entre el conteo y el
-borrado (y vuelva a tener autorización) queda fuera.
+El criterio se vuelve a evaluar dentro del `delete`, así que una fila que se vuelva válida entre el conteo y el
+borrado (por ejemplo, porque el mismo endpoint se volvió a suscribir con una sesión nueva) queda fuera.
 
 ### Después
 
-1. Correr otra vez el **conteo** de (a): debe dar `0`.
-2. El total de la tabla debe ser el de antes menos las filas borradas.
-3. `con_autorizacion` debe ser igual al de antes.
-4. Revisar en los logs del backend que no aparezcan `push_subscription_compensation_failed` ni
-   `push_disconnect_final_cleanup_failed` nuevos. Si aparecen, volver a correr el conteo.
+1. Correr otra vez el **conteo**: las categorías borradas deben dar `0` y `valida` debe ser igual que antes.
+2. Revisar en los logs del backend:
+   - Que no aparezcan `push_subscription_compensation_failed` ni `push_disconnect_final_cleanup_failed` nuevos.
+   - `push_recipients_filtered` (con `count`) debería bajar.
 
 Los avisos que ya habían salido hacia el servicio push del navegador antes del borrado pueden llegar de todos modos:
 borrar la suscripción solo impide envíos nuevos.
 
-## Alternativa atómica (no implementada)
+## Alternativas atómicas (no implementadas)
 
-La solución realmente atómica requiere una migración, por eso no se aplica:
-
-- **Alta en una función SQL.** Una función `save_push_subscription(p_session_id, p_user_id, …)` que, en una sola
-  transacción, hiciera `select … from google_app_sessions where id = p_session_id and revoked_at is null and
-  expires_at > now() for share` y, solo si existe, el upsert en `push_subscriptions`. El `for share` bloquea el
-  borrado de esa sesión hasta el commit del alta.
-- **Desconectar en otra función SQL.** Una función `disconnect_classroom(p_user_id, p_google_id)` que borrara en
-  la misma transacción la autorización (con cascada a las sesiones) y las suscripciones del alumno.
-
-Con eso, un alta queda serializada antes de Desconectar (y su fila se borra) o después (y no encuentra la sesión), sin
-re-chequeo ni compensación. Otra opción equivalente es una llave foránea `push_subscriptions.session_id →
-google_app_sessions(id) on delete cascade`, pero choca con las filas de `session_id` null y con el logout, que marca
-la sesión en lugar de borrarla.
+- **Alta y Desconectar en funciones SQL.** El alta tomaría la sesión con `for share` y haría el upsert en la misma
+  transacción. Desconectar borraría autorización, sesiones y Push juntos. Requiere migración.
+- **Destinatarios válidos en una sola consulta.** Ver
+  [la propuesta de función SQL](propuesta-push-destinatarios-validos.md).

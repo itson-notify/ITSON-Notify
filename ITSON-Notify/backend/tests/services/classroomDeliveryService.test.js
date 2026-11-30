@@ -693,6 +693,11 @@ function createLedgerTestHarness({ nowMs = T0 } = {}) {
     async listPushSubscriptions(userId) {
       return tables.push_subscriptions.filter((s) => s.user_id === userId);
     },
+    // Este repo falso no modela autorizaciones ni sesiones: todo lo del alumno es válido.
+    async listDeliverablePushSubscriptions(userId) {
+      await this.purgeRevokedPushSubscriptions(userId);
+      return { authorized: true, subscriptions: await this.listPushSubscriptions(userId), skipped: 0 };
+    },
     async deletePushSubscription(userId, endpoint) {
       tables.push_subscriptions = tables.push_subscriptions.filter(
         (s) => !(s.user_id === userId && s.endpoint === endpoint),

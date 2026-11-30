@@ -58,6 +58,7 @@ function classroomInternalRouter({
         pushRepo: deliveryRepo.pushRepo,
         channels,
         transports: classroomTransports,
+        logger,
       });
       if (!transports.email && !transports.web_push) {
         logger?.warn?.('despacho_classroom_fallido', { step: 'transports', error_code: 'channel_unconfigured' });

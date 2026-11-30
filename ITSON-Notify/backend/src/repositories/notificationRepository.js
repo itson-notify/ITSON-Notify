@@ -173,6 +173,56 @@ function createNotificationRepository(supabase) {
     );
   }
 
+  // Destinatarios Web Push válidos para un envío. La usan los dos canales push
+  // (calificaciones y tareas de Classroom) y el plan de canales del worker.
+  // Falla cerrado: cualquier error de lectura lanza PersistenceError y quien
+  // llama no envía. Lecturas separadas, todas filtradas por user_id:
+  //   1. Purga ITN-54 de las sesiones marcadas por un logout fallido.
+  //   2. Autorización de Google del alumno. Sin fila -> nadie. Cualquier status
+  //      cuenta (needs_relink incluido): ver README, «Destinatarios Web Push».
+  //   3. Solo suscripciones cuyo session_id es una sesión existente del mismo
+  //      alumno y google_id, sin revoked_at. No se mira expires_at: el Push debe
+  //      seguir llegando cuando la sesión caduca a las 24 h. session_id null o de
+  //      una sesión borrada -> no se envía. Los ids de sesión son aleatorios y no
+  //      se reutilizan, así que una sesión nueva no revalida filas viejas; solo
+  //      un alta nueva del mismo endpoint (upsert) la reasigna a la sesión actual.
+  // Devuelve { authorized, subscriptions, skipped } (skipped: filas descartadas).
+  async function listDeliverablePushSubscriptions(userId) {
+    await purgeRevokedPushSubscriptions(userId);
+    const authorization = check(
+      "google_authorizations",
+      await supabase
+        .from("google_authorizations")
+        .select("user_id,google_id")
+        .eq("user_id", userId)
+        .maybeSingle(),
+    );
+    if (!authorization || authorization.user_id !== userId) {
+      return { authorized: false, subscriptions: [], skipped: 0 };
+    }
+
+    const subs = await listPushSubscriptions(userId);
+    const sessionIds = [...new Set(subs.map((s) => s.session_id).filter(Boolean))];
+    // "*": sin la 011 pedir revoked_at daría 42703; entonces llega undefined.
+    const sessions = sessionIds.length
+      ? check(
+          "google_app_sessions",
+          await supabase
+            .from("google_app_sessions")
+            .select("*")
+            .eq("user_id", userId)
+            .in("id", sessionIds),
+        )
+      : [];
+    const valid = new Set(
+      sessions
+        .filter((s) => s.user_id === userId && s.google_id === authorization.google_id && !s.revoked_at)
+        .map((s) => s.id),
+    );
+    const subscriptions = subs.filter((s) => s.session_id && valid.has(s.session_id));
+    return { authorized: true, subscriptions, skipped: subs.length - subscriptions.length };
+  }
+
   async function deletePushSubscription(userId, endpoint) {
     check(
       "push_subscriptions",
@@ -266,6 +316,7 @@ function createNotificationRepository(supabase) {
     getUserEmail,
     savePushSubscription,
     listPushSubscriptions,
+    listDeliverablePushSubscriptions,
     deletePushSubscription,
     deleteSessionPushSubscriptions,
     deleteSessionEndpointPushSubscription,

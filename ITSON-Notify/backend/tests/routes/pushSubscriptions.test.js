@@ -24,6 +24,12 @@ function crearSesion(
   if (!db.tables.app_users.some((u) => u.id === userId)) {
     db.tables.app_users.push({ id: userId, email });
   }
+  // Como en la 008: una sesión siempre cuelga de una autorización (FK google_id).
+  if (!db.tables.google_authorizations.some((a) => a.user_id === userId)) {
+    db.tables.google_authorizations.push({
+      user_id: userId, google_id: googleId, email, scope: "classroom", refresh_token: "token-cifrado",
+    });
+  }
   db.tables.google_app_sessions.push({
     id: crypto.createHash("sha256").update(sessionId).digest("hex"),
     user_id: userId,
@@ -249,14 +255,6 @@ describe("Rutas y ciclo de vida de Suscripciones Web Push", () => {
   });
 
   test("Desconectar Google Classroom (DELETE /auth/google/session) borra el Push del alumno en todos sus dispositivos y ya no recibe avisos", async () => {
-    db.tables.google_authorizations.push({
-      user_id: userId,
-      google_id: googleId,
-      email: "alumno@potros.itson.edu.mx",
-      scope: "classroom",
-      refresh_token: "token-cifrado",
-    });
-
     const sesionTelefono = crearSesion(db, secret, { userId, googleId });
 
     await request(app)
@@ -303,7 +301,7 @@ describe("Rutas y ciclo de vida de Suscripciones Web Push", () => {
         { subject: "ITSON Notify: cambio de calificación", text: "Base de Datos: 85 a 92." },
         { userId, gradeChangeId: "gc-calif" },
       ),
-      /sin suscripciones/,
+      /sin autorización de Google/,
     );
     assert.strictEqual(entregas.length, 0);
   });
@@ -412,18 +410,21 @@ describe("Rutas y ciclo de vida de Suscripciones Web Push", () => {
 
     await pushRepo.savePushSubscription({
       userId,
+      sessionId: crypto.createHash("sha256").update(sessionId).digest("hex"),
       endpoint: "https://fcm.test/valido",
       p256dh: "k1",
       auth: "a1",
     });
     await pushRepo.savePushSubscription({
       userId,
+      sessionId: crypto.createHash("sha256").update(sessionId).digest("hex"),
       endpoint: "https://fcm.test/no-encontrado-404",
       p256dh: "k2",
       auth: "a2",
     });
     await pushRepo.savePushSubscription({
       userId,
+      sessionId: crypto.createHash("sha256").update(sessionId).digest("hex"),
       endpoint: "https://fcm.test/vencido-410",
       p256dh: "k3",
       auth: "a3",
@@ -491,6 +492,7 @@ describe("Rutas y ciclo de vida de Suscripciones Web Push", () => {
   test("Si todos los endpoints responden 410, se depuran y el envío se registra como fallido", async () => {
     await pushRepo.savePushSubscription({
       userId,
+      sessionId: crypto.createHash("sha256").update(sessionId).digest("hex"),
       endpoint: "https://fcm.test/unico-vencido-410",
       p256dh: "k1",
       auth: "a1",

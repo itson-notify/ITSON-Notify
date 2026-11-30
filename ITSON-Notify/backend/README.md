@@ -649,7 +649,8 @@ las suscripciones de esa sesión y la propia fila:
 - **Antes de cada envío Web Push.** El canal purga el Push de las sesiones marcadas del alumno y luego elige
   destinatarios. La purga **falla cerrado**: si no puede leer las marcas o borrar las suscripciones, ese aviso no
   se envía a **ningún** dispositivo del alumno, queda `failed` en `notifications_log` y se reintenta en la
-  siguiente corrida (hasta 5 intentos). Nunca se envía a una suscripción huérfana.
+  siguiente corrida (hasta 5 intentos). Además, el filtro de destinatarios (abajo) descarta las suscripciones sin
+  autorización o sin sesión existente sin revocar.
 - **En Desconectar.** Desconectar borra **todas** las suscripciones del alumno (ver abajo), lo que incluye las
   de sesiones marcadas.
 
@@ -674,27 +675,77 @@ de apagar el Push desde la app. Orden, para cerrar la carrera con un alta concur
 (Desconectar o logout en medio), borra solo su propia fila (`user_id` + `endpoint` + `session_id`, así que no toca
 un endpoint que otra sesión ya reasignó) y responde 401; si la relectura falla, compensa igual y responde 500. Un
 fallo del compensatorio se registra como `push_subscription_compensation_failed` (solo `error_code`). Cualquier
-intercalado termina sin fila salvo que fallen el barrido final o el compensatorio; esas filas las cubre
+intercalado termina sin fila salvo que fallen el barrido final o el compensatorio. Esas filas quedan sin
+autorización o con una sesión borrada, así que el filtro de destinatarios ya no les envía, y las lista
 [el plan de saneamiento](../docs/database/saneamiento-push-huerfanas.md). Supone que las lecturas van al primario,
 como hace hoy PostgREST en Supabase; con réplicas de lectura atrasadas el re-chequeo dejaría de ser fiable.
 
-Lo que **no** cubre: la purga previa al envío solo borra el Push de sesiones marcadas. Si queda una huérfana por uno
-de esos dos fallos, el envío la usaría hasta que el endpoint responda 404/410 o se sanee. Cubrirlo en el envío
-exigiría filtrar las suscripciones por alumnos con `google_authorizations` (no por sesión activa: las sesiones
-caducan a las 24 h y el Push debe seguir llegando), y eso no está en este cambio.
+**Destinatarios Web Push.** Los dos canales push (calificaciones en `notificationChannels.js` y tareas de Classroom
+en `classroomDeliveryService.js`) y el plan de canales del worker (`hasActivePushSubscriptions`) usan la misma
+función, `listDeliverablePushSubscriptions(userId)` en `notificationRepository.js`. No usa migración: hace lecturas
+separadas, todas filtradas por `user_id`.
+
+1. Corre la purga ITN-54.
+2. Lee la autorización de Google del alumno. Sin fila, no se envía a nadie: calificaciones falla con
+   `push_no_authorization` y Classroom queda `blocked` con `authorization_revoked`.
+3. Se queda solo con las suscripciones cuyo `session_id` es una sesión existente del mismo alumno y `google_id`,
+   sin `revoked_at`.
+   - **No** mira `expires_at`: el Push sigue llegando cuando la sesión caduca a las 24 h. Ningún proceso borra
+     sesiones caducadas.
+   - `session_id` null (filas legacy anteriores a la columna) o de una sesión borrada: no se envía.
+   - Las filas descartadas no se borran y se cuentan en `push_recipients_filtered` (`count`). Las lista
+     [el plan de saneamiento](../docs/database/saneamiento-push-huerfanas.md).
+
+**Falla cerrado.** Si cualquiera de esas lecturas falla, no se llama al proveedor:
+
+- Calificaciones: el aviso queda `failed` y se reintenta.
+- Classroom: queda `not_accepted` transitorio con `push_recipients_lookup_failed`.
+
+Se registra `push_recipients_lookup_failed` o `push_recipients_blocked` solo con `error_code` y `step`
+(`grades` o `classroom`), nunca con endpoint, correo ni `user_id`.
+
+**Reconexión.** `push_subscriptions.session_id` no tiene llave foránea (009): borrar una sesión deja la fila con un
+id que ya no existe. Los ids de sesión son aleatorios y nunca se repiten, así que reconectar (sesión nueva) **no**
+reactiva filas viejas. Solo un alta nueva del mismo endpoint (`upsert` por `endpoint`) liga la fila a la sesión
+actual, y eso es una suscripción explícita desde un dispositivo con sesión válida.
+
+**Status de la autorización (decisión para Julián).** Cuenta cualquier `status`, `needs_relink` incluido.
+`needs_relink` significa que Google rechazó el token (permiso retirado en la cuenta de Google o token caducado),
+pero el alumno sigue teniendo sesión en la app y puede apagar el Push desde Ajustes.
+
+- Bloquearlo cortaría también los avisos de calificaciones de iVirtual, que no dependen de Classroom.
+- Los avisos de **tareas** de Classroom ya se bloquean con `needs_relink` en `classroom_begin_send` (019).
+
+Si Julián prefiere bloquear también el Push con `needs_relink`, basta con filtrar por `status = 'active'` en el
+paso 2.
+
+**Supuesto:** las lecturas son consistentes (primario). Las tres lecturas no son una instantánea única. Un logout o
+un Desconectar que ocurra en medio puede hacer que un envío incluya una suscripción que se está borrando en ese
+momento; eso queda cubierto por los avisos en vuelo de abajo.
+[La propuesta de función SQL](../docs/database/propuesta-push-destinatarios-validos.md) (función SQL, no aplicada) lo haría
+en una sola consulta.
 
 **Avisos en vuelo.** Borrar una suscripción solo impide envíos nuevos. Un aviso que ya se entregó al servicio push
 del navegador (Google, Mozilla, Apple) puede llegar al dispositivo después de Desconectar: no hay forma de
 retirarlo.
 
-**Despliegue y rollback.** Sin migraciones ni variables nuevas: se despliega y se revierte con el commit. Revertir
-vuelve al comportamiento anterior (Desconectar conservaba el Push) y reabre la carrera; las filas que queden por eso
-se sanean con el mismo plan. Ni el despliegue ni el rollback retiran avisos que ya estaban en el servicio push.
+**Despliegue y rollback.** Sin migraciones ni variables nuevas: se despliega y se revierte con el commit.
+
+- **Antes de desplegar:** correr el conteo de solo lectura del plan de saneamiento. Desde el despliegue dejan de
+  recibir avisos las filas `sin_session_id` (legacy), aunque el alumno siga conectado. Para volver a recibirlos
+  tiene que desactivar y activar las notificaciones en ese dispositivo.
+- **Revertir:**
+  - Vuelve el comportamiento anterior: Desconectar conservaba el Push, sin re-chequeo en el alta y sin filtro de
+    destinatarios.
+  - Las suscripciones descartadas por el filtro **vuelven a recibir** avisos.
+  - Las filas que queden se sanean con el mismo plan.
+- Ni el despliegue ni el rollback retiran avisos que ya estaban en el servicio push.
 
 Riesgo residual: la marca cubre el borrado por sesión, no el borrado por `endpoint` del body. Una suscripción
-ligada a otra sesión del mismo navegador, o con `session_id` null, puede quedar huérfana si fallan la baja del
-frontend y el borrado por `endpoint` del backend. Recibe avisos hasta que el endpoint responda 404/410 o el
-navegador se suscriba de nuevo.
+ligada a **otra sesión todavía válida** del mismo navegador puede quedar activa si fallan la baja del frontend y el
+borrado por `endpoint` del backend. El filtro no la descarta porque esa sesión sigue existiendo sin revocar. Recibe
+avisos hasta que esa sesión se cierre o se borre, el endpoint responda 404/410 o el navegador se suscriba de nuevo.
+Las de `session_id` null ya no reciben envíos.
 
 Con una cookie emitida antes de ITN-53 (`Path=/auth/google`), `/api` responde 401 hasta volver a entrar con Google.
 

@@ -165,7 +165,7 @@ describe("ITN-54 - Push huérfano tras un logout con limpieza fallida", () => {
     assert.equal(revocadas().length, 0);
   });
 
-  test("la purga no toca filas con session_id null ni un endpoint que una sesión nueva volvió a suscribir", async () => {
+  test("la purga no toca filas con session_id null ni un endpoint que una sesión nueva volvió a suscribir; el envío omite la de session_id null", async () => {
     const { laptop } = await logoutLaptopConLimpiezaFallida();
     // Fila heredada sin sesión (valor por defecto de savePushSubscription).
     await pushRepo.savePushSubscription({ userId, endpoint: "https://fcm.test/heredada", p256dh: "p", auth: "a" });
@@ -177,7 +177,8 @@ describe("ITN-54 - Push huérfano tras un logout con limpieza fallida", () => {
     const { entregas, enviar } = canal();
     await enviar();
 
-    assert.deepEqual(entregas.sort(), ["https://fcm.test/heredada", LAPTOP, TELEFONO]);
+    // La fila heredada (session_id null) se conserva pero no recibe envíos.
+    assert.deepEqual(entregas.sort(), [LAPTOP, TELEFONO]);
     assert.deepEqual(endpoints(), ["https://fcm.test/heredada", LAPTOP, TELEFONO]);
     assert.equal(db.tables.google_app_sessions.some((s) => s.id === laptop.hash), false);
   });
@@ -192,7 +193,7 @@ describe("ITN-54 - Push huérfano tras un logout con limpieza fallida", () => {
     assert.deepEqual(endpoints(), []);
 
     const { entregas, enviar } = canal();
-    await assert.rejects(enviar(), /sin suscripciones/);
+    await assert.rejects(enviar(), /sin autorización de Google/);
     assert.deepEqual(entregas, []);
   });
 
