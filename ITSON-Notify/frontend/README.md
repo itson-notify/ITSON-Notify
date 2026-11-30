@@ -23,6 +23,41 @@ comparten `public/legal.css`: sin scripts, sin seguimiento y sin recursos extern
 El backend regresa del login de Google a `FRONTEND_URL`, que debe apuntar a la app: `https://itn-app.cozcatl.dev/app` en
 producción y `http://localhost:5173/app` en local.
 
+Para revisar el build como lo sirve Railway (mismo `try_files`, sin Caddy real):
+
+```bash
+npm run build && npm run check:served
+```
+
+El CI lo corre después del build.
+
+## Despliegue coordinado y rollback
+
+Mover la app a `/app` toca dos servicios de Railway: el frontend (código) y el backend (variable `FRONTEND_URL`). El
+backend usa `FRONTEND_URL` para regresar del login de Google y del permiso de tareas, y su **origen** para CORS y para
+aceptar escrituras; el origen no cambia (`https://itn-app.cozcatl.dev`), solo la ruta.
+
+**Despliegue**, en este orden y seguido:
+
+1. Desplegar el frontend nuevo (inicio en `/`, app en `/app`). Comprobar en una ventana privada que `/`, `/app`,
+   `/privacidad` y `/terminos` abren sin pedir sesión.
+2. En el servicio `backend`, cambiar `FRONTEND_URL` a `https://itn-app.cozcatl.dev/app` (sin `/` final) y desplegar el
+   cambio.
+3. Entrar con Google desde `/app` y confirmar que el regreso llega a `/app?classroom=auth_success…` y no al inicio.
+
+Entre el paso 1 y el 2, quien entre con Google regresa al inicio (`/?classroom=…`) con la sesión ya iniciada y tiene que
+tocar «Entrar a la app»: funciona, pero por eso el paso 2 va justo después.
+
+**Rollback**, en orden inverso y seguido:
+
+1. En el servicio `backend`, volver `FRONTEND_URL` a `https://itn-app.cozcatl.dev` (sin `/app`) y desplegar el cambio.
+2. Desplegar el frontend anterior (la app en `/`): volver a desplegar el deployment previo desde Railway o revertir el
+   cambio en `main`.
+
+Si solo se revierte el frontend y `FRONTEND_URL` sigue terminando en `/app`, el login regresa a `/app`, que el frontend
+anterior no tiene: Railway responde con su `index.html` (la app) por el fallback, pero no se probó así; por eso
+`FRONTEND_URL` se revierte primero.
+
 ## Variables
 
 Van en `frontend/.env` (Vite no lee el `.env` de la raíz). Son públicas: quedan en el bundle, así que nunca pongas

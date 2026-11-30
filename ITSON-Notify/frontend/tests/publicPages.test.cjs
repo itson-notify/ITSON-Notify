@@ -44,7 +44,43 @@ test('privacidad incluye la declaración de Uso Limitado y el contacto', () => {
   const text = read(PAGES.privacidad).replace(/<[^>]+>/g, '').replace(/\s+/g, ' ');
   assert.ok(text.includes('El uso que ITSON Notify hace de la información recibida de las APIs de Google cumple con la '
     + 'Política de Datos de Usuario de los Servicios de API de Google, incluidos los requisitos de Uso Limitado.'));
-  assert.ok(text.includes('[CORREO_DE_CONTACTO]') || /@/.test(text), 'falta el correo de contacto');
+});
+
+const CONTACT = 'itsonnotify@gmail.com';
+const textOf = file => read(file).replace(/<[^>]+>/g, '').replace(/\s+/g, ' ');
+
+test('privacidad y términos usan solo el correo de contacto del proyecto', () => {
+  for (const file of [PAGES.privacidad, PAGES.terminos]) {
+    const html = read(file);
+    assert.ok(hrefs(html).includes(`mailto:${CONTACT}`), `${file} sin mailto:${CONTACT}`);
+    const correos = new Set(html.match(/[\w.+-]+@[\w-]+(?:\.[\w-]+)+/g));
+    assert.deepEqual([...correos], [CONTACT], `${file} tiene otros correos: ${[...correos]}`);
+  }
+});
+
+test('privacidad: refresh token cifrado, eliminación por correo y respaldos', () => {
+  const text = textOf(PAGES.privacidad);
+  assert.match(text, /token de actualización\*? ?\(refresh token\), cifrado/);
+  assert.match(text, /el token de acceso se usa en ese momento y no se guarda/);
+  assert.ok(text.includes(`solicítalo por correo a ${CONTACT} y el equipo de ITSON Notify atenderá tu solicitud`));
+  assert.match(text, /copias de seguridad de la base de datos pueden conservar tus datos hasta que expiren/);
+  assert.match(text, /Si borrar la suscripción falla, la sesión se cierra igual/);
+});
+
+test('privacidad: desactivar tareas describe solo lo que hace la 018 (sin la cancelación de la 019)', () => {
+  const text = textOf(PAGES.privacidad);
+  assert.match(text, /borra tus tareas guardadas, sus entregas \(estado de entrega y calificación\) y sus eventos de tarea nueva/);
+  // La 019 (cancelación de avisos pendientes por trigger) no está aplicada en producción.
+  assert.doesNotMatch(text, /se cancelan|historial de los ya enviados|trigger|019/i);
+});
+
+test('las páginas no prometen seguridad absoluta ni avisos de tareas nuevas', () => {
+  for (const file of Object.values(PAGES)) {
+    const text = textOf(file);
+    assert.doesNotMatch(text, /\b(100 ?%|totalmente segur|completamente segur|por completo|garantizamos la seguridad|siempre seguro)/i, file);
+    assert.doesNotMatch(text, /avis\w+ [^.]*cuando hay una tarea nueva/i, file);
+  }
+  assert.match(textOf(PAGES.privacidad), /El aviso automático de tareas nuevas de Classroom todavía no está activo/);
 });
 
 test('términos aclara que no hay afiliación con ITSON ni Google', () => {

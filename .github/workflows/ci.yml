@@ -41,3 +41,5 @@ jobs:
       - run: npm run build
         env:
           VITE_BACKEND_URL: https://api.itson-notify.test
+      # Sirve dist/ con la regla try_files de Railpack y revisa /, /app, /app/, /privacidad y /terminos.
+      - run: npm run check:served
