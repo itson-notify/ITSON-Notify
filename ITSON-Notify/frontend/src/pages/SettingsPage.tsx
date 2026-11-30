@@ -57,7 +57,7 @@ export function SettingsPage({
 
   const disconnectClassroom = () => askConfirm({
     title: '¿Desconectar Google Classroom?',
-    body: 'Dejaremos de sincronizar tus cursos de Classroom. Puedes volver a conectarlo cuando quieras.',
+    body: 'Dejaremos de sincronizar tus cursos de Classroom y se apagarán las notificaciones del navegador en todos tus dispositivos. Puedes volver a conectarlo cuando quieras.',
     label: 'Desconectar', danger: true,
     onConfirm: async () => {
       try {

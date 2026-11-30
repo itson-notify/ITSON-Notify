@@ -191,6 +191,20 @@ function createNotificationRepository(supabase) {
     );
   }
 
+  // Desconectar Classroom: borra todas las suscripciones Web Push del alumno, en
+  // todos sus dispositivos y también las de session_id null. Devuelve cuántas
+  // borró. 42P01 (falta la 009): no hay suscripciones -> 0. Cualquier otro error
+  // lanza PersistenceError: quien llama decide fallar cerrado.
+  async function deleteAllPushSubscriptions(userId) {
+    const deleted = await supabase
+      .from("push_subscriptions")
+      .delete()
+      .eq("user_id", userId)
+      .select("id");
+    if (deleted.error?.code === UNDEFINED_TABLE) return 0;
+    return check("push_subscriptions", deleted).length;
+  }
+
   // ITN-54 - Purga las suscripciones Web Push de las sesiones que el logout marcó
   // con revoked_at (migración 011) y luego borra esas sesiones. Solo toca sesiones
   // marcadas: Desconectar borra sesiones sin marcarlas y las filas con session_id
@@ -240,6 +254,7 @@ function createNotificationRepository(supabase) {
     listPushSubscriptions,
     deletePushSubscription,
     deleteSessionPushSubscriptions,
+    deleteAllPushSubscriptions,
     purgeRevokedPushSubscriptions,
   };
 }

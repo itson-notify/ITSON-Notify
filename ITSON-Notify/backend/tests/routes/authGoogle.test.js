@@ -199,7 +199,7 @@ describe('Rutas /auth/google', () => {
     assert.equal(res.status, 403);
     assert.equal(db.grants.size, 1);
   });
-  it('elimina la autorización al desconectar Classroom sin desactivar suscripciones Push', async () => {
+  it('elimina la autorización y las suscripciones Push del alumno al desconectar Classroom', async () => {
     const db = makeDb();
     db.grants.set('g1', { google_id: 'g1', user_id: 'u1', email: 'a@gmail.com' });
     db.pushSubscriptions.set('https://fcm.test/telefono', {
@@ -211,7 +211,7 @@ describe('Rutas /auth/google', () => {
     assert.equal(res.status, 204);
     assert.equal(db.grants.size, 0);
     assert.equal(db.deletions, 1);
-    assert.equal(db.pushSubscriptions.size, 1);
+    assert.equal(db.pushSubscriptions.size, 0);
     assert.match(res.headers['set-cookie'].join(';'), /itn41_google_session=/);
     assert.ok(cookiePaths(res.headers['set-cookie'], 'itn41_google_session').includes('/'));
   });

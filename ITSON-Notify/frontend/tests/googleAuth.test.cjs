@@ -193,3 +193,40 @@ test('el módulo backend carga en un build de producción mock sin VITE_BACKEND_
   assert.equal(backend.mockMode, true);
   assert.equal(backend.backendUrl, 'http://localhost:3000');
 });
+
+test('el aviso de Desconectar Classroom dice que se apagan las notificaciones del navegador en todos los dispositivos', async () => {
+  const jsx = (type, props) => ({ type, props });
+  const { SettingsPage } = compile('pages/SettingsPage.tsx', id => {
+    if (id === 'react/jsx-runtime') return { jsx, jsxs: jsx, Fragment: 'Fragment' };
+    if (id === '@/components/icons') return { I: new Proxy({}, { get: () => () => null }) };
+    if (id === '@/services/googleAuth') return { connectGoogle() {}, disconnectGoogle: async () => { disconnects++; } };
+    return new Proxy({}, { get: (_, key) => key });
+  });
+  let disconnects = 0;
+  const pedidos = [];
+  const tree = SettingsPage({
+    settings: { itsonStatus: 'ok', classroomConnected: true, classroomEmail: 'alumna@example.test', categories: {}, pushOn: true, emailOn: true },
+    setSettings() {}, onFix() {}, notify() {},
+    askConfirm: req => pedidos.push(req),
+  });
+  const nodos = [];
+  (function recorrer(n) {
+    if (!n || typeof n !== 'object') return;
+    if (Array.isArray(n)) return n.forEach(recorrer);
+    if (n.type) nodos.push(n);
+    Object.values(n.props ?? {}).forEach(recorrer);
+  })(tree);
+  const boton = nodos.find(n => n.type === 'button' && n.props.children === 'Desconectar');
+  assert.ok(boton);
+
+  boton.props.onClick();
+  assert.equal(pedidos.length, 1);
+  assert.equal(disconnects, 0);
+  assert.equal(pedidos[0].title, '¿Desconectar Google Classroom?');
+  assert.equal(pedidos[0].danger, true);
+  assert.match(pedidos[0].body, /Dejaremos de sincronizar tus cursos de Classroom/);
+  assert.match(pedidos[0].body, /se apagarán las notificaciones del navegador en todos tus dispositivos/);
+
+  await pedidos[0].onConfirm();
+  assert.equal(disconnects, 1);
+});

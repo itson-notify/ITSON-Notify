@@ -224,21 +224,23 @@ function authGoogleRouter({ config, supabase, logger = console, fetchImpl = fetc
     }
   });
 
-  // El botón «Desconectar» borra solo la autorización de Classroom, sin
-  // desactivar las suscripciones Web Push de calificaciones ni de otros dispositivos.
+  // El botón «Desconectar» borra la autorización de Classroom y todas las sesiones
+  // del alumno. Como sin sesión ya no hay forma de gestionar el Push desde la app,
+  // también borra todas sus suscripciones Web Push (todos los dispositivos).
   router.delete("/session", async (req, res) => {
     if (req.get("origin") !== frontend.origin) return res.status(403).json({ error: "origen_no_permitido" });
     try {
       const session = await currentSession(req);
       if (!session) return res.status(401).json({ error: "no_autenticado" });
-      // ITN-54: borrar la autorización arrastra en cascada las sesiones, incluidas
-      // las marcadas por un logout cuya limpieza Push falló. Se purgan antes; si la
-      // purga falla, Desconectar se aborta (500) para no perder las marcas.
+      // Primero el Push: si falla, Desconectar se aborta (500) sin tocar la
+      // autorización ni las sesiones, para que el alumno pueda reintentar y no
+      // queden dispositivos recibiendo avisos sin sesión que los controle. Esto
+      // también cubre las huérfanas de un logout con limpieza fallida (ITN-54).
       try {
-        const { subscriptions } = await pushRepo.purgeRevokedPushSubscriptions(session.userId);
-        if (subscriptions > 0) logger.info("push_orphans_purged", { count: subscriptions, step: "disconnect" });
+        const subscriptions = await pushRepo.deleteAllPushSubscriptions(session.userId);
+        if (subscriptions > 0) logger.info("push_subscriptions_deleted", { count: subscriptions, step: "disconnect" });
       } catch (error) {
-        logger.warn("push_orphan_purge_failed", { error_code: error?.code ?? null, step: "disconnect" });
+        logger.warn("push_disconnect_cleanup_failed", { error_code: error?.code ?? null, step: "disconnect" });
         throw error;
       }
       const { error } = await supabase.from("google_authorizations")

@@ -248,7 +248,7 @@ describe("Rutas y ciclo de vida de Suscripciones Web Push", () => {
     assert.strictEqual(entregas[0].payload.body, "Cálculo: 90 a 95.");
   });
 
-  test("Desconectar Google Classroom (DELETE /auth/google/session) no desactiva Push de calificaciones ni de otros dispositivos", async () => {
+  test("Desconectar Google Classroom (DELETE /auth/google/session) borra el Push del alumno en todos sus dispositivos y ya no recibe avisos", async () => {
     db.tables.google_authorizations.push({
       user_id: userId,
       google_id: googleId,
@@ -284,8 +284,8 @@ describe("Rutas y ciclo de vida de Suscripciones Web Push", () => {
     assert.strictEqual(disconnectRes.status, 204);
     assert.strictEqual(db.tables.google_authorizations.length, 0);
 
-    // Las suscripciones Web Push en laptop y teléfono siguen activas para calificaciones
-    assert.strictEqual(db.tables.push_subscriptions.length, 2);
+    // Sin sesión ya no hay forma de gestionar el Push: se borran laptop y teléfono
+    assert.strictEqual(db.tables.push_subscriptions.length, 0);
 
     const entregas = [];
     const channel = webPushChannel({
@@ -298,11 +298,14 @@ describe("Rutas y ciclo de vida de Suscripciones Web Push", () => {
       },
     });
 
-    await channel.send(
-      { subject: "ITSON Notify: cambio de calificación", text: "Base de Datos: 85 a 92." },
-      { userId, gradeChangeId: "gc-calif" },
+    await assert.rejects(
+      channel.send(
+        { subject: "ITSON Notify: cambio de calificación", text: "Base de Datos: 85 a 92." },
+        { userId, gradeChangeId: "gc-calif" },
+      ),
+      /sin suscripciones/,
     );
-    assert.strictEqual(entregas.length, 2);
+    assert.strictEqual(entregas.length, 0);
   });
 
   test("Flujo A -> logout -> B en el mismo navegador: B no recibe alertas privadas del alumno A", async () => {
