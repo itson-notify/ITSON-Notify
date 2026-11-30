@@ -432,7 +432,8 @@ function createFakeSupabase() {
       return { reached, release: () => release() };
     },
     takePause(table, op) {
-      const i = db.pauses.findIndex((p) => p.table === table && p.op === op);
+      // op "*" pausa la n-ésima operación de cualquier tipo sobre la tabla.
+      const i = db.pauses.findIndex((p) => p.table === table && (p.op === op || p.op === "*"));
       if (i === -1) return null;
       const p = db.pauses[i];
       p.left -= 1;

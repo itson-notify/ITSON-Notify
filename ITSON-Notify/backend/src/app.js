@@ -143,12 +143,15 @@ function createApp({
   // (user_id + endpoint + session_id). Si otra sesión ya reasignó el endpoint,
   // no la toca. Un fallo se registra solo con error_code: nunca endpoint, correo
   // ni user_id. No relanza: la respuesta ya es un error.
+  // Devuelve cuántas filas borró, o null si falló.
   async function compensatePushSubscription(userId, sessionId, endpoint) {
     try {
-      await notificationRepo.deleteSessionEndpointPushSubscription(userId, sessionId, endpoint);
-      logger.info("push_subscription_compensated", { step: "subscribe" });
+      const removed = await notificationRepo.deleteSessionEndpointPushSubscription(userId, sessionId, endpoint);
+      logger.info("push_subscription_compensated", { step: "subscribe", count: removed });
+      return removed;
     } catch (err) {
       logger.warn("push_subscription_compensation_failed", { error_code: err?.code ?? null, step: "subscribe" });
+      return null;
     }
   }
 
@@ -177,16 +180,25 @@ function createApp({
       }
 
       const sessionId = sessionHash(session.sessionId);
-      const result = await notificationRepo.savePushSubscription({
+      const result = await notificationRepo.claimPushSubscription({
         userId: session.userId,
         sessionId,
+        sessionCreatedAt: session.createdAt ?? null,
         endpoint,
         p256dh,
         auth,
         userAgent: req.headers["user-agent"] ?? null,
       });
-      if (result?.forbidden) {
-        return res.status(403).json({ error: "no_autorizado" });
+      // Escenario B: el endpoint ya es de una sesión más nueva (este navegador volvió
+      // a entrar). No se escribe nada y se responde 2xx: el frontend da de baja el
+      // navegador ante cualquier error, y eso mataría la suscripción nueva.
+      if (result.status === "superseded") {
+        logger.info("push_subscription_superseded", { step: "subscribe" });
+        return res.status(200).json({ status: "superseded" });
+      }
+      if (result.status === "conflict") {
+        logger.warn("push_subscription_conflict", { step: "subscribe" });
+        return res.status(409).json({ error: "suscripcion_en_conflicto" });
       }
 
       // Re-chequeo tras el upsert: cierra la carrera con Desconectar y con el logout.
@@ -207,7 +219,13 @@ function createApp({
         throw err;
       }
       if (!stillValid) {
-        await compensatePushSubscription(session.userId, sessionId, endpoint);
+        const removed = await compensatePushSubscription(session.userId, sessionId, endpoint);
+        // Si no había nada mío que borrar porque otra sesión ya reasignó el endpoint,
+        // no se responde error (el frontend daría de baja el navegador del dueño nuevo).
+        if (removed === 0) {
+          const owner = await notificationRepo.getEndpointOwner(endpoint).catch(() => null);
+          if (owner && owner.sessionId !== sessionId) return res.status(200).json({ status: "superseded" });
+        }
         return res.status(401).json({ error: "no_autenticado" });
       }
       res.status(201).json({ status: "subscribed" });

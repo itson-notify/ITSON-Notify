@@ -122,7 +122,7 @@ describe("Carrera entre el alta Push y Desconectar", () => {
     const otra = sesion(otroUserId, "g-otro");
     assert.equal((await suscribir(otra.cookie, OTRO)).status, 201);
 
-    const upsert = db.pauseAt("push_subscriptions", "upsert");
+    const upsert = db.pauseAt("push_subscriptions", "insert");
     const alta = suscribir(laptop.cookie, LAPTOP);
     await upsert.reached; // S1 ya leyó la sesión como válida
 
@@ -178,7 +178,7 @@ describe("Carrera entre el alta Push y Desconectar", () => {
     const laptop = sesion();
     const telefono = sesion();
 
-    const upsert = db.pauseAt("push_subscriptions", "upsert");
+    const upsert = db.pauseAt("push_subscriptions", "insert");
     const alta = suscribir(laptop.cookie, LAPTOP);
     await upsert.reached;
     assert.equal((await desconectar(telefono.cookie)).status, 204);
@@ -229,7 +229,7 @@ describe("Carrera entre el alta Push y Desconectar", () => {
   test("(iii) y luego reconexión: la huérfana sigue ligada a una sesión borrada y no recibe; el dispositivo nuevo sí", async () => {
     const laptop = sesion();
     const telefono = sesion();
-    const upsert = db.pauseAt("push_subscriptions", "upsert");
+    const upsert = db.pauseAt("push_subscriptions", "insert");
     const alta = suscribir(laptop.cookie, LAPTOP);
     await upsert.reached;
     assert.equal((await desconectar(telefono.cookie)).status, 204);
@@ -267,7 +267,7 @@ describe("Carrera entre el alta Push y Desconectar", () => {
 
   test("reconexión concurrente: un alta de la sesión vieja que llega después de reconectar se compensa", async () => {
     const vieja = sesion();
-    const upsert = db.pauseAt("push_subscriptions", "upsert");
+    const upsert = db.pauseAt("push_subscriptions", "insert");
     const alta = suscribir(vieja.cookie, LAPTOP);
     await upsert.reached;
     assert.equal((await desconectar(vieja.cookie)).status, 204);
@@ -284,7 +284,7 @@ describe("Carrera entre el alta Push y Desconectar", () => {
   test("volver a suscribir el mismo endpoint tras reconectar lo liga a la sesión nueva (alta explícita) y recibe", async () => {
     const laptop = sesion();
     const telefono = sesion();
-    const upsert = db.pauseAt("push_subscriptions", "upsert");
+    const upsert = db.pauseAt("push_subscriptions", "insert");
     const alta = suscribir(laptop.cookie, LAPTOP);
     await upsert.reached;
     assert.equal((await desconectar(telefono.cookie)).status, 204);
@@ -305,7 +305,7 @@ describe("Carrera entre el alta Push y Desconectar", () => {
     const telefono = sesion();
     const otra = sesion(otroUserId, "g-otro");
     assert.equal((await suscribir(otra.cookie, OTRO)).status, 201);
-    const upsert = db.pauseAt("push_subscriptions", "upsert");
+    const upsert = db.pauseAt("push_subscriptions", "insert");
     const alta = suscribir(laptop.cookie, LAPTOP);
     await upsert.reached;
     assert.equal((await desconectar(telefono.cookie)).status, 204);
@@ -323,7 +323,7 @@ describe("Carrera entre el alta Push y Desconectar", () => {
     const telefono = sesion();
     assert.equal((await suscribir(telefono.cookie, TELEFONO)).status, 201);
 
-    const upsert = db.pauseAt("push_subscriptions", "upsert");
+    const upsert = db.pauseAt("push_subscriptions", "insert");
     const alta = suscribir(laptop.cookie, LAPTOP);
     await upsert.reached;
     assert.equal((await logout(laptop.cookie)).status, 204);
@@ -345,7 +345,12 @@ describe("Carrera entre el alta Push y Desconectar", () => {
     assert.equal((await suscribir(nueva.cookie, LAPTOP)).status, 201);
 
     recheck.release();
-    assert.equal((await alta).status, 401);
+    // Escenario B: no hay nada de la sesión vieja que compensar y el endpoint ya es de
+    // otra sesión. Se responde 2xx (no 401) para que el frontend no dé de baja el
+    // navegador, que ahora pertenece a la sesión nueva.
+    const res = await alta;
+    assert.equal(res.status, 200);
+    assert.deepEqual(res.body, { status: "superseded" });
     const fila = db.tables.push_subscriptions.find((s) => s.endpoint === LAPTOP);
     assert.equal(fila?.session_id, nueva.hash);
   });

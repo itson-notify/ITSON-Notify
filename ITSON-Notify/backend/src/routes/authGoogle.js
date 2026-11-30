@@ -224,39 +224,72 @@ function authGoogleRouter({ config, supabase, logger = console, fetchImpl = fetc
     }
   });
 
-  // El botón «Desconectar» borra la autorización de Classroom y todas las sesiones
-  // del alumno. Como sin sesión ya no hay forma de gestionar el Push desde la app,
-  // también borra todas sus suscripciones Web Push (todos los dispositivos).
+  // El botón «Desconectar» borra la autorización de Classroom, las sesiones del
+  // alumno y sus suscripciones Web Push (sin sesión ya no habría forma de
+  // apagarlas desde la app).
   //
-  // Orden (carrera con POST /push/subscriptions, ver app.js):
-  //   1. Barrido previo del Push. Si falla: 500 sin tocar nada más, reintentable.
-  //      Cubre el caso común y las huérfanas de un logout fallido (ITN-54).
-  //   2. Borrar autorización y sesiones. Desde aquí ninguna lectura de sesión es válida.
-  //   3. Barrido final del Push: borra lo que un alta concurrente haya escrito
-  //      antes de este punto. Un alta que escriba después ya ve la sesión borrada
-  //      en su re-chequeo y borra su propia fila. Si este barrido falla, la
-  //      autorización ya no existe y el alumno no puede reintentar: se registra y
-  //      se responde 204 (Desconectar sí ocurrió).
+  // Escenario A (reconexión concurrente): todo se acota a una FOTO tomada al
+  // inicio, y lo creado después no se toca.
+  //   0. Foto: autorización (updated_at) e ids de las sesiones del alumno. Si falla: 500 sin borrar nada.
+  //   1. P1, barrido previo del Push: session_id en la foto, null o colgante. Si falla: 500, reintentable.
+  //   2. Autorización: se vuelven a leer las sesiones; si hay alguna fuera de la
+  //      foto, alguien reconectó y la autorización se conserva. Si no, se borra solo
+  //      si updated_at sigue igual (borrado condicional). La reconexión siempre
+  //      actualiza updated_at antes de crear la sesión. Borrarla arrastra en
+  //      cascada sus sesiones (008).
+  //   3. Sesiones por id dentro de la foto (por si la autorización se conservó).
+  //   4. P2, barrido final con el mismo criterio que P1: borra lo que un alta
+  //      concurrente de una sesión de la foto haya escrito antes. Un alta que
+  //      escriba después ve su sesión borrada en el re-chequeo y compensa (app.js).
+  //      Si P2 falla: se registra y se responde 204 (Desconectar sí ocurrió).
+  // Hueco sin transacción (README, «Reconexión durante Desconectar»): si la
+  // reconexión actualiza la autorización antes de la foto y crea su sesión
+  // después de la relectura del paso 2, la cascada borra esa sesión nueva.
   router.delete("/session", async (req, res) => {
     if (req.get("origin") !== frontend.origin) return res.status(403).json({ error: "origen_no_permitido" });
     try {
       const session = await currentSession(req);
       if (!session) return res.status(401).json({ error: "no_autenticado" });
+      const { userId, googleId } = session;
+
+      const { data: authorization, error: authReadError } = await supabase.from("google_authorizations")
+        .select("user_id, google_id, updated_at").eq("user_id", userId).eq("google_id", googleId).maybeSingle();
+      if (authReadError) throw authReadError;
+      const { data: sessionRows, error: sessionsReadError } = await supabase.from("google_app_sessions")
+        .select("id").eq("user_id", userId);
+      if (sessionsReadError) throw sessionsReadError;
+      const snapshotIds = (sessionRows ?? []).map((row) => row.id);
+
       try {
-        const subscriptions = await pushRepo.deleteAllPushSubscriptions(session.userId);
+        const subscriptions = await pushRepo.deleteDisconnectPushSubscriptions(userId, snapshotIds);
         if (subscriptions > 0) logger.info("push_subscriptions_deleted", { count: subscriptions, step: "disconnect" });
       } catch (error) {
         logger.warn("push_disconnect_cleanup_failed", { error_code: error?.code ?? null, step: "disconnect" });
         throw error;
       }
-      const { error } = await supabase.from("google_authorizations")
-        .delete().eq("user_id", session.userId).eq("google_id", session.googleId);
-      if (error) throw error;
-      const { error: sessionsError } = await supabase.from("google_app_sessions")
-        .delete().eq("user_id", session.userId).eq("google_id", session.googleId);
-      if (sessionsError) throw sessionsError;
+
+      const { data: currentRows, error: recheckError } = await supabase.from("google_app_sessions")
+        .select("id").eq("user_id", userId);
+      if (recheckError) throw recheckError;
+      const reconnected = (currentRows ?? []).some((row) => !snapshotIds.includes(row.id));
+      let authorizationDeleted = false;
+      if (authorization && !reconnected) {
+        let query = supabase.from("google_authorizations").delete().eq("user_id", userId).eq("google_id", googleId);
+        query = authorization.updated_at == null
+          ? query.is("updated_at", null) : query.eq("updated_at", authorization.updated_at);
+        const { data: deleted, error } = await query.select("user_id");
+        if (error) throw error;
+        authorizationDeleted = (deleted ?? []).length > 0;
+      }
+      if (!authorizationDeleted) logger.info("disconnect_authorization_kept", { step: "disconnect" });
+
+      if (snapshotIds.length) {
+        const { error: sessionsError } = await supabase.from("google_app_sessions")
+          .delete().eq("user_id", userId).in("id", snapshotIds);
+        if (sessionsError) throw sessionsError;
+      }
       try {
-        const late = await pushRepo.deleteAllPushSubscriptions(session.userId);
+        const late = await pushRepo.deleteDisconnectPushSubscriptions(userId, snapshotIds);
         if (late > 0) logger.info("push_subscriptions_deleted", { count: late, step: "disconnect_final" });
       } catch (error) {
         logger.warn("push_disconnect_final_cleanup_failed", { error_code: error?.code ?? null, step: "disconnect_final" });
