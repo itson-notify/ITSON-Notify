@@ -74,12 +74,11 @@ function createClassroomDeliveryRepository(supabase, { pushRepo } = {}) {
     return data ?? null;
   }
 
-  // Purga suscripciones de sesiones revocadas (ITN-54) y devuelve si el alumno
-  // tiene al menos una suscripción Web Push activa.
+  // ¿El alumno tiene al menos una suscripción Web Push a la que se puede enviar?
+  // Mismo filtro que los canales (autorización + sesión existente sin revocar).
   async function hasActivePushSubscriptions(userId) {
-    await basePushRepo.purgeRevokedPushSubscriptions(userId);
-    const subs = await basePushRepo.listPushSubscriptions(userId);
-    return Array.isArray(subs) && subs.length > 0;
+    const { subscriptions } = await basePushRepo.listDeliverablePushSubscriptions(userId);
+    return Array.isArray(subscriptions) && subscriptions.length > 0;
   }
 
   async function materializeEvent({ eventId, channels, policyVersion = "v1" }) {

@@ -135,8 +135,8 @@ function createNotificationRepository(supabase) {
     return row?.email ?? null;
   }
 
-  // Guarda o reasigna exclusivamente la suscripción Web Push de un dispositivo
-  // vinculándola a la sesión actual del dispositivo.
+  // Upsert por endpoint sin comprobar antigüedad de sesiones. La ruta de alta ya
+  // no lo usa (usa claimPushSubscription); queda para semillas de pruebas.
   async function savePushSubscription({
     userId,
     sessionId = null,
@@ -173,6 +173,56 @@ function createNotificationRepository(supabase) {
     );
   }
 
+  // Destinatarios Web Push válidos para un envío. La usan los dos canales push
+  // (calificaciones y tareas de Classroom) y el plan de canales del worker.
+  // Falla cerrado: cualquier error de lectura lanza PersistenceError y quien
+  // llama no envía. Lecturas separadas, todas filtradas por user_id:
+  //   1. Purga ITN-54 de las sesiones marcadas por un logout fallido.
+  //   2. Autorización de Google del alumno. Sin fila -> nadie. Cualquier status
+  //      cuenta (needs_relink incluido): ver README, «Destinatarios Web Push».
+  //   3. Solo suscripciones cuyo session_id es una sesión existente del mismo
+  //      alumno y google_id, sin revoked_at. No se mira expires_at: el Push debe
+  //      seguir llegando cuando la sesión caduca a las 24 h. session_id null o de
+  //      una sesión borrada -> no se envía. Los ids de sesión son aleatorios y no
+  //      se reutilizan, así que una sesión nueva no revalida filas viejas; solo
+  //      un alta nueva del mismo endpoint (claimPushSubscription) la reasigna a la sesión actual.
+  // Devuelve { authorized, subscriptions, skipped } (skipped: filas descartadas).
+  async function listDeliverablePushSubscriptions(userId) {
+    await purgeRevokedPushSubscriptions(userId);
+    const authorization = check(
+      "google_authorizations",
+      await supabase
+        .from("google_authorizations")
+        .select("user_id,google_id")
+        .eq("user_id", userId)
+        .maybeSingle(),
+    );
+    if (!authorization || authorization.user_id !== userId) {
+      return { authorized: false, subscriptions: [], skipped: 0 };
+    }
+
+    const subs = await listPushSubscriptions(userId);
+    const sessionIds = [...new Set(subs.map((s) => s.session_id).filter(Boolean))];
+    // "*": sin la 011 pedir revoked_at daría 42703; entonces llega undefined.
+    const sessions = sessionIds.length
+      ? check(
+          "google_app_sessions",
+          await supabase
+            .from("google_app_sessions")
+            .select("*")
+            .eq("user_id", userId)
+            .in("id", sessionIds),
+        )
+      : [];
+    const valid = new Set(
+      sessions
+        .filter((s) => s.user_id === userId && s.google_id === authorization.google_id && !s.revoked_at)
+        .map((s) => s.id),
+    );
+    const subscriptions = subs.filter((s) => s.session_id && valid.has(s.session_id));
+    return { authorized: true, subscriptions, skipped: subs.length - subscriptions.length };
+  }
+
   async function deletePushSubscription(userId, endpoint) {
     check(
       "push_subscriptions",
@@ -189,6 +239,124 @@ function createNotificationRepository(supabase) {
         .eq("user_id", userId)
         .eq("session_id", sessionId),
     );
+  }
+
+  // Borrado compensatorio del alta (POST /push/subscriptions): solo la fila de
+  // este endpoint que sigue ligada a esta sesión y a este alumno. Devuelve
+  // cuántas borró (0 si otra sesión ya la reasignó).
+  async function deleteSessionEndpointPushSubscription(userId, sessionId, endpoint) {
+    return check(
+      "push_subscriptions",
+      await supabase
+        .from("push_subscriptions")
+        .delete()
+        .eq("user_id", userId)
+        .eq("session_id", sessionId)
+        .eq("endpoint", endpoint)
+        .select("id"),
+    ).length;
+  }
+
+  // ¿A quién pertenece hoy el endpoint? { userId, sessionId } o null.
+  async function getEndpointOwner(endpoint) {
+    const row = check(
+      "push_subscriptions",
+      await supabase.from("push_subscriptions").select("user_id,session_id").eq("endpoint", endpoint).maybeSingle(),
+    );
+    return row ? { userId: row.user_id, sessionId: row.session_id } : null;
+  }
+
+  // ¿La sesión `otherId` existe, no está revocada y es más nueva que `mineCreatedAt`?
+  // Sin created_at en alguna de las dos no se puede comparar: se trata como no más nueva.
+  async function isNewerLiveSession(otherId, mineCreatedAt) {
+    const other = check(
+      "google_app_sessions",
+      await supabase.from("google_app_sessions").select("*").eq("id", otherId).maybeSingle(),
+    );
+    if (!other || other.revoked_at || !other.created_at || !mineCreatedAt) return false;
+    return Date.parse(other.created_at) > Date.parse(mineCreatedAt);
+  }
+
+  // Alta del endpoint para esta sesión (escenario B). Sustituye al upsert por
+  // endpoint, que dejaba que un alta vieja pisara la fila de una sesión nueva.
+  //   - Sin fila: insert. Si otra alta lo insertó a la vez (23505), se reevalúa.
+  //   - Fila de esta misma sesión: se actualizan las llaves.
+  //   - Fila de otra sesión: si esa sesión existe, no está revocada y es más
+  //     nueva que la mía -> "superseded" (no se toca). Si no (borrada, revocada,
+  //     más vieja o session_id null) se reasigna.
+  // Toda actualización es compare-and-swap en una sola sentencia: solo si la fila
+  // sigue ligada al session_id leído. Si cambió entretanto, se reevalúa (hasta 3
+  // veces) y si no se estabiliza -> "conflict".
+  // Devuelve { status: "saved" | "superseded" | "conflict", row? }.
+  async function claimPushSubscription({ userId, sessionId, sessionCreatedAt = null, endpoint, p256dh, auth, userAgent = null }) {
+    const patch = { user_id: userId, session_id: sessionId, p256dh, auth, user_agent: userAgent, updated_at: new Date().toISOString() };
+    for (let intento = 0; intento < 3; intento += 1) {
+      const existing = check(
+        "push_subscriptions",
+        await supabase.from("push_subscriptions").select("id,user_id,session_id").eq("endpoint", endpoint).maybeSingle(),
+      );
+      if (!existing) {
+        const inserted = await supabase.from("push_subscriptions").insert({ ...patch, endpoint }).select(PUSH_COLUMNS);
+        if (inserted.error?.code === "23505") continue;
+        return { status: "saved", row: check("push_subscriptions", inserted)[0] ?? null };
+      }
+      if (existing.session_id !== sessionId && existing.session_id &&
+          await isNewerLiveSession(existing.session_id, sessionCreatedAt)) {
+        return { status: "superseded" };
+      }
+      let query = supabase.from("push_subscriptions").update(patch).eq("endpoint", endpoint);
+      query = existing.session_id == null ? query.is("session_id", null) : query.eq("session_id", existing.session_id);
+      const updated = check("push_subscriptions", await query.select(PUSH_COLUMNS));
+      if (updated.length === 1) return { status: "saved", row: updated[0] };
+    }
+    return { status: "conflict" };
+  }
+
+  // Desconectar Classroom (escenario A): borra solo las suscripciones del alumno
+  // que existían en la foto de Desconectar, nunca las de una sesión creada
+  // después (reconexión concurrente). Tres sentencias, todas filtradas por user_id:
+  //   1. session_id dentro de la foto (sessionIds);
+  //   2. session_id null (filas legacy);
+  //   3. session_id de una sesión que ya no existe (colgantes). Se leen primero
+  //      las suscripciones y después las sesiones: toda fila leída apunta a una
+  //      sesión que existía antes de esa lectura, así que si después no aparece es
+  //      porque se borró. Los ids de sesión no se reutilizan.
+  // Filtrar por session_id (no por id de fila) hace que una fila reasignada a una
+  // sesión nueva entre la lectura y el borrado no coincida. Devuelve cuántas
+  // borró. 42P01 (falta la 009) -> 0. Otro error lanza PersistenceError.
+  async function deleteDisconnectPushSubscriptions(userId, sessionIds) {
+    const borrar = async (filtro) => {
+      const res = await filtro(supabase.from("push_subscriptions").delete().eq("user_id", userId)).select("id");
+      if (res.error?.code === UNDEFINED_TABLE) return null;
+      return check("push_subscriptions", res).length;
+    };
+    let total = 0;
+    const ids = [...new Set(sessionIds)];
+    if (ids.length) {
+      const n = await borrar((q) => q.in("session_id", ids));
+      if (n === null) return 0;
+      total += n;
+    }
+    const nulas = await borrar((q) => q.is("session_id", null));
+    if (nulas === null) return total;
+    total += nulas;
+
+    const restantes = check(
+      "push_subscriptions",
+      await supabase.from("push_subscriptions").select("session_id").eq("user_id", userId),
+    );
+    const otras = [...new Set(restantes.map((r) => r.session_id).filter((id) => id && !ids.includes(id)))];
+    if (otras.length) {
+      const vivas = new Set(
+        check(
+          "google_app_sessions",
+          await supabase.from("google_app_sessions").select("id").eq("user_id", userId).in("id", otras),
+        ).map((r) => r.id),
+      );
+      const colgantes = otras.filter((id) => !vivas.has(id));
+      if (colgantes.length) total += (await borrar((q) => q.in("session_id", colgantes))) ?? 0;
+    }
+    return total;
   }
 
   // ITN-54 - Purga las suscripciones Web Push de las sesiones que el logout marcó
@@ -238,8 +406,13 @@ function createNotificationRepository(supabase) {
     getUserEmail,
     savePushSubscription,
     listPushSubscriptions,
+    listDeliverablePushSubscriptions,
     deletePushSubscription,
     deleteSessionPushSubscriptions,
+    deleteSessionEndpointPushSubscription,
+    getEndpointOwner,
+    claimPushSubscription,
+    deleteDisconnectPushSubscriptions,
     purgeRevokedPushSubscriptions,
   };
 }
